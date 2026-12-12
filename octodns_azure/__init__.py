@@ -1004,8 +1004,6 @@ class AzureProvider(AzureBaseProvider):
     SUPPORTS_DYNAMIC = True
     SUPPORTS_DYNAMIC_SUBNETS = True
     SUPPORTS_DNSSEC = True
-    # Azure signs with ECDSAP256SHA256 only and doesn't let you choose.
-    DNSSEC_ALGORITHMS = frozenset((13,))
 
     def __init__(self, *args, dnssec_timeout=900, **kwargs):
         super().__init__(*args, **kwargs)
@@ -2081,6 +2079,14 @@ class AzureProvider(AzureBaseProvider):
         'Canceled': (None, False),
     }
 
+    # Operation names from core's BaseProvider.DNSSEC_OP_*, spelled out so
+    # this module doesn't need a core release that defines them. withdraw_ds
+    # isn't something Azure can do, SUPPORTS_DNSSEC_DS_WITHDRAWAL is False.
+    _DNSSEC_OPERATIONS = {
+        'enable': '_dnssec_enable',
+        'stop_signing': '_dnssec_stop_signing',
+    }
+
     def _dnssec_state(self, zone):
         zone_name = zone.name[:-1]
         if self._check_zone(zone_name) is None:
@@ -2252,16 +2258,10 @@ class AzureProvider(AzureBaseProvider):
         dnssec = (getattr(plan, 'meta', None) or {}).get('dnssec')
         if not dnssec:
             return
-        operations = {
-            self.DNSSEC_OP_ENABLE: self._dnssec_enable,
-            self.DNSSEC_OP_STOP_SIGNING: self._dnssec_stop_signing,
-        }
         for operation in dnssec['operations']:
             try:
-                fn = operations[operation]
+                fn = getattr(self, self._DNSSEC_OPERATIONS[operation])
             except KeyError:
-                # withdraw_ds isn't something Azure can do,
-                # SUPPORTS_DNSSEC_DS_WITHDRAWAL is False
                 raise AzureException(
                     f'{plan.desired.decoded_name}: unsupported DNSSEC '
                     f'operation {operation}'
