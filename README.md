@@ -77,6 +77,10 @@ providers:
     # defaults to: https://management.azure.com
     # docs: https://docs.microsoft.com/en-us/python/api/azure-mgmt-resource/azure.mgmt.resource.applicationclient?view=azure-python#parameters
     #base_url: https://management.azure.com
+    # How long, in seconds, apply waits for Azure to finish signing or
+    # unsigning a zone. Only used for zones with DNSSEC configured.
+    # Default 900
+    #dnssec_timeout: 900
 ```
 
 The variables starting with `env/` above can be hidden in environment variables and octoDNS will automatically search for them in the shell. It is possible to also hard-code into the config file: eg, resource_group.
@@ -118,6 +122,26 @@ AzureProvider supports the following healthcheck options for dynamic records (fr
         timeout: 7
         num_failures: 4
 ```
+
+#### DNSSEC
+
+AzureProvider can sign and unsign public zones through the zone's `dnssec` config in octoDNS. This relies on DNSSEC support in octoDNS core that hasn't been released yet. Azure Private DNS zones can't be signed.
+
+```yaml
+zones:
+  example.com.:
+    sources:
+      - config
+    targets:
+      - azure
+    dnssec:
+      enabled: true
+```
+
+* Azure generates and manages the keys. It signs with ECDSAP256SHA256 (algorithm 13) only and uses compact NSEC for denial of existence. It rolls the zone-signing key automatically.
+* Signing and unsigning are long-running operations. Apply waits for them for up to `dnssec_timeout` seconds and fails if they haven't finished. The operation keeps running at Azure, and planning the zone fails until it finishes.
+* After signing a zone, apply logs its DS records at INFO. Add one of them at your registrar or in the parent zone to turn on validation.
+* Uses the Azure DNS `2023-07-01-preview` API version for DNSSEC operations only. The credential needs the `Microsoft.Network/dnszones/dnssecConfigs/default/read`, `/write`, and `/delete` permissions.
 
 ### Development
 
