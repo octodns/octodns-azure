@@ -964,6 +964,10 @@ class AzureProvider(AzureBaseProvider):
         # https://learn.microsoft.com/en-us/rest/api/dns/record-sets/list-by-dns-zone
         # Top default 100
         top: 100
+        # How long, in seconds, apply waits for Azure to finish signing or
+        # unsigning a zone with DNSSEC configured.
+        # dnssec_timeout default 900
+        dnssec_timeout: 900
 
         Example config file with variables:
             "
