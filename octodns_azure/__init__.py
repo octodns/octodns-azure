@@ -1009,8 +1009,14 @@ class AzureProvider(AzureBaseProvider):
 
     def __init__(self, *args, dnssec_timeout=900, **kwargs):
         super().__init__(*args, **kwargs)
-        self.log.debug('__init__: dnssec_timeout=%d', dnssec_timeout)
-        self.dnssec_timeout = dnssec_timeout
+        self.log.debug('__init__: dnssec_timeout=%s', dnssec_timeout)
+        try:
+            self.dnssec_timeout = int(dnssec_timeout)
+        except (TypeError, ValueError):
+            raise AzureException(
+                f'dnssec_timeout must be a number of seconds, got '
+                f'{dnssec_timeout!r}'
+            )
         self.__dnssec_client = None
         self.__tm_client = None
         # zone_name (no trailing dot) -> {(record_name, type): target_id} for
@@ -2075,15 +2081,16 @@ class AzureProvider(AzureBaseProvider):
         state = config.provisioning_state
         if state == 'Succeeded':
             return True
-        if state == 'Failed':
-            # An earlier enable or disable failed. Report the opposite of
-            # what's wanted so the plan includes the change and apply retries
-            # it.
+        if state in ('Failed', 'Canceled'):
+            # An earlier enable or disable didn't finish. Report the opposite
+            # of what's wanted so the plan includes the change and apply
+            # retries it.
             wanted = zone.dnssec.get('enabled')
             self.log.warning(
-                '_dnssec_enabled: %s DNSSEC configuration is Failed, '
+                '_dnssec_enabled: %s DNSSEC configuration is %s, '
                 'planning to %s it again',
                 zone.decoded_name,
+                state,
                 'enable' if wanted else 'disable',
             )
             return not wanted
@@ -2180,7 +2187,7 @@ class AzureProvider(AzureBaseProvider):
         )
         for value in ds:
             self.log.info(
-                '_dnssec_enable:   %s DS %d %d %d %s',
+                '_dnssec_enable:   %s DS %s %s %s %s',
                 zone.decoded_name,
                 value['key_tag'],
                 value['algorithm'],

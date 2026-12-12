@@ -139,7 +139,7 @@ zones:
 ```
 
 * Azure generates and manages the keys. It signs with ECDSAP256SHA256 (algorithm 13) only and uses compact NSEC for denial of existence. It rolls the zone-signing key automatically.
-* Signing and unsigning are long-running operations. Apply waits for them for up to `dnssec_timeout` seconds and fails if they haven't finished. The operation keeps running at Azure, and planning the zone fails until it finishes.
+* Signing and unsigning are long-running operations. Apply waits for them for up to `dnssec_timeout` seconds, after the zone's record changes, and raises if they haven't finished, which stops the rest of the sync. The operation keeps running at Azure, and planning raises for that zone until it finishes.
 * After signing a zone, apply logs its DS records at INFO. Add one of them at your registrar or in the parent zone to turn on validation.
 * Uses the Azure DNS `2023-07-01-preview` API version for DNSSEC operations only. The credential needs the `Microsoft.Network/dnszones/dnssecConfigs/default/read`, `/write`, and `/delete` permissions.
 

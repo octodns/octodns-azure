@@ -4968,6 +4968,13 @@ class TestAzureDnssec(TestCase):
 
         provider = self._get_provider(dnssec_timeout=42)
         self.assertEqual(42, provider.dnssec_timeout)
+        # from YAML or env/ it may be a string
+        provider = self._get_provider(dnssec_timeout='60')
+        self.assertEqual(60, provider.dnssec_timeout)
+        for bad in ('soon', None):
+            with self.assertRaises(AzureException) as ctx:
+                self._get_provider(dnssec_timeout=bad)
+            self.assertIn('dnssec_timeout must be a number', str(ctx.exception))
 
     def test_dnssec_enabled(self):
         provider = self._get_provider()
@@ -5002,7 +5009,12 @@ class TestAzureDnssec(TestCase):
         get.return_value = self._config('Failed')
         with self.assertLogs(provider.log, level='WARNING') as logs:
             self.assertFalse(provider._dnssec_enabled(zone))
-        self.assertIn('planning to enable it again', logs.output[0])
+        self.assertIn('is Failed, planning to enable it again', logs.output[0])
+        get.return_value = self._config('Canceled')
+        with self.assertLogs(provider.log, level='WARNING') as logs:
+            self.assertFalse(provider._dnssec_enabled(zone))
+        self.assertIn('is Canceled, planning to enable', logs.output[0])
+        get.return_value = self._config('Failed')
         zone = self._zone(enabled=False, provider=provider)
         with self.assertLogs(provider.log, level='WARNING') as logs:
             self.assertTrue(provider._dnssec_enabled(zone))
