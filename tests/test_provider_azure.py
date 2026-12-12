@@ -4931,7 +4931,7 @@ class TestAzureDnssec(TestCase):
         poller.result.return_value = result
         return poller
 
-    def _plan(self, zone, desired_enabled):
+    def _plan(self, zone, operations, state=None):
         return Plan(
             zone,
             zone,
@@ -4939,13 +4939,119 @@ class TestAzureDnssec(TestCase):
             True,
             meta={
                 'dnssec': {
-                    'enabled': {
-                        'existing': not desired_enabled,
-                        'desired': desired_enabled,
-                    }
+                    'state': state or {'signing': False},
+                    'enabled': True,
+                    'operations': operations,
                 }
             },
         )
+
+    def test_dnssec_state(self):
+        provider = self._get_provider()
+        get = self.dnssec_client.dnssec_configs.get
+
+        # zone doesn't exist yet, no lookup
+        zone = self._zone(exists=False, provider=provider)
+        self.assertEqual({'signing': False}, provider._dnssec_state(zone))
+        get.assert_not_called()
+
+        zone = self._zone(provider=provider)
+
+        # unsigned, Azure 404s
+        get.side_effect = ResourceNotFoundError('DNSSEC is not enabled')
+        self.assertEqual({'signing': False}, provider._dnssec_state(zone))
+        get.assert_called_once_with('mock_rg', 'unit.tests')
+        get.side_effect = None
+
+        for provider_state, signing, in_progress in (
+            ('Succeeded', True, False),
+            ('Creating', False, True),
+            ('Updating', True, True),
+            ('Deleting', True, True),
+            ('Failed', None, False),
+            ('Canceled', None, False),
+        ):
+            get.return_value = self._config(provider_state)
+            self.assertEqual(
+                {
+                    'signing': signing,
+                    'in_progress': in_progress,
+                    'provider_state': provider_state,
+                },
+                provider._dnssec_state(zone),
+            )
+            # observed state doesn't depend on intent
+            disabled = self._zone(enabled=False, provider=provider)
+            self.assertEqual(
+                provider._dnssec_state(zone), provider._dnssec_state(disabled)
+            )
+
+        # one we don't know is treated as in progress
+        for provider_state in ('Migrating', None):
+            get.return_value = self._config(provider_state)
+            with self.assertLogs(provider.log, level='WARNING') as logs:
+                self.assertEqual(
+                    {
+                        'signing': None,
+                        'in_progress': True,
+                        'provider_state': provider_state,
+                    },
+                    provider._dnssec_state(zone),
+                )
+            self.assertIn(
+                f'unrecognized DNSSEC provisioning state {provider_state}',
+                logs.output[0],
+            )
+
+    def test_plan(self):
+        provider = self._get_provider()
+        provider._azure_zones.add('unit.tests')
+        # no records
+        self.dns_client.record_sets.list_by_dns_zone.return_value = []
+        get = self.dnssec_client.dnssec_configs.get
+
+        enable = Zone('unit.tests.', [], dnssec={'enabled': True})
+        disable = Zone('unit.tests.', [], dnssec={'enabled': False})
+
+        # unsigned
+        get.side_effect = ResourceNotFoundError('DNSSEC is not enabled')
+        plan = provider.plan(enable)
+        self.assertEqual([], plan.changes)
+        self.assertEqual(['enable'], plan.meta['dnssec']['operations'])
+        self.assertFalse(plan.meta['dnssec']['state']['signing'])
+        self.assertIsNone(provider.plan(disable))
+        get.side_effect = None
+
+        # signed
+        get.return_value = self._signed_config()
+        self.assertIsNone(provider.plan(enable))
+        plan = provider.plan(disable)
+        self.assertEqual(['stop_signing'], plan.meta['dnssec']['operations'])
+        self.assertEqual(
+            'Succeeded', plan.meta['dnssec']['state']['provider_state']
+        )
+
+        # an earlier operation failed, the configured one is planned again
+        # and the plan shows what Azure reported
+        get.return_value = self._config('Failed')
+        plan = provider.plan(enable)
+        self.assertEqual(['enable'], plan.meta['dnssec']['operations'])
+        state = plan.meta['dnssec']['state']
+        self.assertIsNone(state['signing'])
+        self.assertEqual('Failed', state['provider_state'])
+        plan = provider.plan(disable)
+        self.assertEqual(['stop_signing'], plan.meta['dnssec']['operations'])
+
+        # in progress, nothing planned
+        for provider_state in ('Creating', 'Deleting'):
+            get.return_value = self._config(provider_state)
+            self.assertIsNone(provider.plan(enable))
+            self.assertIsNone(provider.plan(disable))
+
+        # not configured, no lookup
+        get.reset_mock()
+        self.assertIsNone(provider.plan(Zone('unit.tests.', [])))
+        get.assert_not_called()
 
     def test_flags(self):
         self.assertTrue(AzureProvider.SUPPORTS_DNSSEC)
@@ -4975,76 +5081,6 @@ class TestAzureDnssec(TestCase):
             with self.assertRaises(AzureException) as ctx:
                 self._get_provider(dnssec_timeout=bad)
             self.assertIn('dnssec_timeout must be a number', str(ctx.exception))
-
-    def test_dnssec_enabled(self):
-        provider = self._get_provider()
-        get = self.dnssec_client.dnssec_configs.get
-
-        # zone doesn't exist yet, no lookup
-        zone = self._zone(exists=False, provider=provider)
-        self.assertFalse(provider._dnssec_enabled(zone))
-        get.assert_not_called()
-
-        zone = self._zone(provider=provider)
-
-        # unsigned, Azure 404s
-        get.side_effect = ResourceNotFoundError('DNSSEC is not enabled')
-        self.assertFalse(provider._dnssec_enabled(zone))
-        get.assert_called_once_with('mock_rg', 'unit.tests')
-
-        get.side_effect = None
-        get.return_value = self._signed_config()
-        self.assertTrue(provider._dnssec_enabled(zone))
-
-        # in progress
-        for state in ('Creating', 'Deleting', 'Updating', 'Unknown'):
-            get.return_value = self._config(state)
-            with self.assertRaises(AzureException) as ctx:
-                provider._dnssec_enabled(zone)
-            self.assertIn(
-                f'DNSSEC configuration is {state}', str(ctx.exception)
-            )
-
-        # failed reports the opposite of what's wanted so apply retries it
-        get.return_value = self._config('Failed')
-        with self.assertLogs(provider.log, level='WARNING') as logs:
-            self.assertFalse(provider._dnssec_enabled(zone))
-        self.assertIn('is Failed, planning to enable it again', logs.output[0])
-        get.return_value = self._config('Canceled')
-        with self.assertLogs(provider.log, level='WARNING') as logs:
-            self.assertFalse(provider._dnssec_enabled(zone))
-        self.assertIn('is Canceled, planning to enable', logs.output[0])
-        get.return_value = self._config('Failed')
-        zone = self._zone(enabled=False, provider=provider)
-        with self.assertLogs(provider.log, level='WARNING') as logs:
-            self.assertTrue(provider._dnssec_enabled(zone))
-        self.assertIn('planning to disable it again', logs.output[0])
-
-    def test_plan(self):
-        provider = self._get_provider()
-        provider._azure_zones.add('unit.tests')
-        # no records
-        self.dns_client.record_sets.list_by_dns_zone.return_value = []
-        get = self.dnssec_client.dnssec_configs.get
-        get.side_effect = ResourceNotFoundError('DNSSEC is not enabled')
-
-        desired = Zone('unit.tests.', [], dnssec={'enabled': True})
-        plan = provider.plan(desired)
-        self.assertEqual(
-            {'dnssec': {'enabled': {'existing': False, 'desired': True}}},
-            plan.meta,
-        )
-        self.assertEqual([], plan.changes)
-
-        # already signed, nothing to do
-        get.side_effect = None
-        get.return_value = self._signed_config()
-        self.assertIsNone(provider.plan(desired))
-
-        # not configured, no lookup
-        get.reset_mock()
-        self.assertIsNone(provider.plan(Zone('unit.tests.', [])))
-        get.assert_not_called()
 
     def test_dnssec_keys(self):
         provider = self._get_provider()
@@ -5106,25 +5142,51 @@ class TestAzureDnssec(TestCase):
         provider = self._get_provider(dnssec_timeout=42)
         zone = self._zone(provider=provider)
         begin = self.dnssec_client.dnssec_configs.begin_create_or_update
-        poller = self._poller(result=self._signed_config())
+        poller = self._poller()
         begin.return_value = poller
+        self.dnssec_client.dnssec_configs.get.return_value = (
+            self._signed_config()
+        )
 
         with self.assertLogs(provider.log, level='INFO') as logs:
-            self.assertEqual(0, provider.apply(self._plan(zone, True)))
+            self.assertEqual(0, provider.apply(self._plan(zone, ['enable'])))
         begin.assert_called_once_with('mock_rg', 'unit.tests')
         poller.wait.assert_called_once_with(42)
+        poller.result.assert_called_once_with()
         self.dnssec_client.dnssec_configs.begin_delete.assert_not_called()
         output = '\n'.join(logs.output)
         self.assertIn(
             'enabling DNSSEC for unit.tests., waiting up to 42s', output
         )
+        self.assertIn(
+            'Once this provider is serving the zone\'s delegation', output
+        )
         self.assertIn('unit.tests. DS 11920 13 2 ABCD', output)
 
+    def test_apply_enable_ds_best_effort(self):
+        provider = self._get_provider()
+        zone = self._zone(provider=provider)
+        begin = self.dnssec_client.dnssec_configs.begin_create_or_update
+        begin.return_value = self._poller()
+        get = self.dnssec_client.dnssec_configs.get
+
         # signed, but no DS data yet
-        poller.result.return_value = self._config()
+        get.return_value = self._config()
         with self.assertLogs(provider.log, level='WARNING') as logs:
-            provider.apply(self._plan(zone, True))
+            provider.apply(self._plan(zone, ['enable']))
         self.assertIn('returned no DS data yet', logs.output[0])
+
+        # the config went away in between
+        get.side_effect = ResourceNotFoundError('DNSSEC is not enabled')
+        with self.assertLogs(provider.log, level='WARNING') as logs:
+            provider.apply(self._plan(zone, ['enable']))
+        self.assertIn('returned no DS data yet', logs.output[0])
+
+        # retrieving them fails, the apply doesn't
+        get.side_effect = HttpResponseError('boom')
+        with self.assertLogs(provider.log, level='WARNING') as logs:
+            provider.apply(self._plan(zone, ['enable']))
+        self.assertIn('failed to retrieve DS records', logs.output[0])
 
     def test_apply_enable_new_zone(self):
         provider = self._get_provider()
@@ -5133,57 +5195,95 @@ class TestAzureDnssec(TestCase):
             name_servers=['ns1.azure.']
         )
         begin = self.dnssec_client.dnssec_configs.begin_create_or_update
-        begin.return_value = self._poller(result=self._signed_config())
+        begin.return_value = self._poller()
+        self.dnssec_client.dnssec_configs.get.return_value = (
+            self._signed_config()
+        )
 
         order = Mock()
         order.attach_mock(self.dns_client.zones.create_or_update, 'create')
         order.attach_mock(begin, 'sign')
-        provider.apply(self._plan(zone, True))
+        provider.apply(self._plan(zone, ['enable']))
         # zone created before it's signed
         self.assertEqual(
             ['create', 'sign'], [c[0] for c in order.mock_calls[:2]]
         )
 
-    def test_apply_disable(self):
+    def test_apply_stop_signing(self):
         provider = self._get_provider()
         zone = self._zone(enabled=False, provider=provider)
         begin = self.dnssec_client.dnssec_configs.begin_delete
         begin.return_value = self._poller()
 
         with self.assertLogs(provider.log, level='INFO') as logs:
-            provider.apply(self._plan(zone, False))
+            provider.apply(self._plan(zone, ['stop_signing']))
         begin.assert_called_once_with('mock_rg', 'unit.tests')
-        self.dnssec_client.dnssec_configs.begin_create_or_update.assert_not_called()
+        dnssec_configs = self.dnssec_client.dnssec_configs
+        dnssec_configs.begin_create_or_update.assert_not_called()
         self.assertIn('unit.tests. is no longer signed', logs.output[-1])
+
+    def test_apply_operations_in_order(self):
+        provider = self._get_provider()
+        zone = self._zone(provider=provider)
+        dnssec_configs = self.dnssec_client.dnssec_configs
+        dnssec_configs.begin_create_or_update.return_value = self._poller()
+        dnssec_configs.begin_delete.return_value = self._poller()
+        dnssec_configs.get.return_value = self._signed_config()
+
+        provider.apply(self._plan(zone, ['stop_signing', 'enable']))
+        self.assertEqual(
+            ['begin_delete', 'begin_create_or_update'],
+            [
+                c[0]
+                for c in dnssec_configs.mock_calls
+                if c[0] in ('begin_delete', 'begin_create_or_update')
+            ],
+        )
+
+    def test_apply_unsupported_operation(self):
+        provider = self._get_provider()
+        zone = self._zone(provider=provider)
+        with self.assertRaises(AzureException) as ctx:
+            provider.apply(self._plan(zone, ['withdraw_ds']))
+        self.assertEqual(
+            'unit.tests.: unsupported DNSSEC operation withdraw_ds',
+            str(ctx.exception),
+        )
 
     def test_apply_timeout(self):
         provider = self._get_provider(dnssec_timeout=5)
         zone = self._zone(provider=provider)
         poller = self._poller(done=False, status='InProgress')
-        self.dnssec_client.dnssec_configs.begin_create_or_update.return_value = (
-            poller
-        )
-        with self.assertRaises(AzureException) as ctx:
-            provider.apply(self._plan(zone, True))
-        self.assertIn('timed out after 5s', str(ctx.exception))
-        self.assertIn('to enable DNSSEC, status InProgress', str(ctx.exception))
-        poller.result.assert_not_called()
+        dnssec_configs = self.dnssec_client.dnssec_configs
+        dnssec_configs.begin_create_or_update.return_value = poller
+        dnssec_configs.begin_delete.return_value = poller
 
-        self.dnssec_client.dnssec_configs.begin_delete.return_value = poller
-        with self.assertRaises(AzureException) as ctx:
-            provider.apply(self._plan(zone, False))
-        self.assertIn('to disable DNSSEC', str(ctx.exception))
+        # warns and carries on
+        with self.assertLogs(provider.log, level='WARNING') as logs:
+            provider.apply(self._plan(zone, ['enable']))
+        self.assertIn(
+            'still waiting for Azure to enable DNSSEC after 5s, status '
+            'InProgress',
+            logs.output[0],
+        )
+        poller.result.assert_not_called()
+        # no DS lookup while it's still running
+        dnssec_configs.get.assert_not_called()
+
+        with self.assertLogs(provider.log, level='WARNING') as logs:
+            provider.apply(self._plan(zone, ['stop_signing']))
+        self.assertIn('to disable DNSSEC after 5s', logs.output[0])
+        self.assertNotIn('no longer signed', '\n'.join(logs.output))
 
     def test_apply_failed(self):
         provider = self._get_provider()
         zone = self._zone(provider=provider)
         poller = self._poller()
         poller.result.side_effect = HttpResponseError('signing failed')
-        self.dnssec_client.dnssec_configs.begin_create_or_update.return_value = (
-            poller
-        )
+        dnssec_configs = self.dnssec_client.dnssec_configs
+        dnssec_configs.begin_create_or_update.return_value = poller
         with self.assertRaises(HttpResponseError):
-            provider.apply(self._plan(zone, True))
+            provider.apply(self._plan(zone, ['enable']))
 
     def test_apply_no_dnssec(self):
         provider = self._get_provider()
@@ -5191,8 +5291,22 @@ class TestAzureDnssec(TestCase):
         record = Record.new(
             zone, 'a', {'type': 'A', 'ttl': 60, 'value': '1.2.3.4'}
         )
-        plan = Plan(zone, zone, [Create(record)], True)
-        provider.apply(plan)
-        self.dns_client.record_sets.create_or_update.assert_called_once()
-        self.dnssec_client.dnssec_configs.begin_create_or_update.assert_not_called()
-        self.dnssec_client.dnssec_configs.begin_delete.assert_not_called()
+        dnssec_configs = self.dnssec_client.dnssec_configs
+
+        # no DNSSEC meta
+        provider.apply(Plan(zone, zone, [Create(record)], True))
+        self.assertEqual(
+            1, self.dns_client.record_sets.create_or_update.call_count
+        )
+
+        # octoDNS before 1.11, Plan has no meta at all
+        plan = Mock(spec=['existing', 'desired', 'changes', 'exists'])
+        plan.desired = zone
+        plan.changes = [Create(record)]
+        provider._apply(plan)
+        self.assertEqual(
+            2, self.dns_client.record_sets.create_or_update.call_count
+        )
+
+        dnssec_configs.begin_create_or_update.assert_not_called()
+        dnssec_configs.begin_delete.assert_not_called()

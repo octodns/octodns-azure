@@ -2069,36 +2069,47 @@ class AzureProvider(AzureBaseProvider):
         except ResourceNotFoundError:
             return None
 
-    def _dnssec_enabled(self, zone):
+    # Azure provisioning states of a zone's DNSSEC config, mapped to
+    # (signing, in_progress). Failed and Canceled leave the zone's signing
+    # state unknown; core plans the configured operation again.
+    _DNSSEC_PROVISIONING_STATES = {
+        'Succeeded': (True, False),
+        'Creating': (False, True),
+        'Updating': (True, True),
+        'Deleting': (True, True),
+        'Failed': (None, False),
+        'Canceled': (None, False),
+    }
+
+    def _dnssec_state(self, zone):
         zone_name = zone.name[:-1]
         if self._check_zone(zone_name) is None:
             # signing a zone that doesn't exist yet happens after _apply
             # creates it
-            return False
+            return {'signing': False}
         config = self._dnssec_config(zone_name)
         if config is None:
-            return False
-        state = config.provisioning_state
-        if state == 'Succeeded':
-            return True
-        if state in ('Failed', 'Canceled'):
-            # An earlier enable or disable didn't finish. Report the opposite
-            # of what's wanted so the plan includes the change and apply
-            # retries it.
-            wanted = zone.dnssec.get('enabled')
+            return {'signing': False}
+        provider_state = config.provisioning_state
+        try:
+            signing, in_progress = self._DNSSEC_PROVISIONING_STATES[
+                provider_state
+            ]
+        except KeyError:
+            # The API doesn't enumerate its provisioning states. Treat one we
+            # don't know as still running so nothing is planned on top of it.
             self.log.warning(
-                '_dnssec_enabled: %s DNSSEC configuration is %s, '
-                'planning to %s it again',
+                '_dnssec_state: %s has unrecognized DNSSEC provisioning '
+                'state %s, treating it as in progress',
                 zone.decoded_name,
-                state,
-                'enable' if wanted else 'disable',
+                provider_state,
             )
-            return not wanted
-        raise AzureException(
-            f'{zone.decoded_name}: DNSSEC configuration is {state}, an '
-            'earlier enable or disable is still in progress at Azure. Wait '
-            'for it to finish and plan again'
-        )
+            signing, in_progress = None, True
+        return {
+            'signing': signing,
+            'in_progress': in_progress,
+            'provider_state': provider_state,
+        }
 
     @staticmethod
     def _dnssec_keys_from_config(config):
@@ -2148,79 +2159,114 @@ class AzureProvider(AzureBaseProvider):
         return self._dnssec_keys_from_config(config)
 
     def _dnssec_wait(self, poller, zone, action):
+        '''Waits up to dnssec_timeout for the operation. Returns True when it
+        finished, raising if it failed, and False when it's still running.'''
         poller.wait(self.dnssec_timeout)
         if not poller.done():
-            raise AzureException(
-                f'{zone.decoded_name}: timed out after {self.dnssec_timeout}s '
-                f'waiting for Azure to {action} DNSSEC, status '
-                f'{poller.status()}. The operation continues at Azure and '
-                'planning reports it as in progress until it finishes, then '
-                'run again. Increase dnssec_timeout to wait longer'
+            self.log.warning(
+                '_dnssec_wait: %s still waiting for Azure to %s DNSSEC after '
+                '%ss, status %s. It continues at Azure and the next plan '
+                'reports it as in progress until it finishes. Increase '
+                'dnssec_timeout to wait longer',
+                zone.decoded_name,
+                action,
+                self.dnssec_timeout,
+                poller.status(),
             )
+            return False
         # raises if the operation failed
-        return poller.result()
+        poller.result()
+        return True
+
+    def _dnssec_log_ds(self, zone):
+        # Best effort, a failure here mustn't fail the apply
+        try:
+            keys = self.dnssec_keys(zone)
+            ds = keys['ds'] if keys else []
+            if not ds:
+                self.log.warning(
+                    '_dnssec_log_ds: %s is signed but Azure returned no DS '
+                    'data yet, retrieve it later',
+                    zone.decoded_name,
+                )
+                return
+            self.log.info(
+                '_dnssec_log_ds: %s is signed. Once this provider is serving '
+                'the zone\'s delegation, add one of these DS records at the '
+                'registrar or parent to turn on validation:',
+                zone.decoded_name,
+            )
+            for value in ds:
+                self.log.info(
+                    '_dnssec_log_ds:   %s DS %s %s %s %s',
+                    zone.decoded_name,
+                    value['key_tag'],
+                    value['algorithm'],
+                    value['digest_type'],
+                    value['digest'],
+                )
+        except Exception:
+            self.log.warning(
+                '_dnssec_log_ds: failed to retrieve DS records for %s, '
+                'retrieve them later',
+                zone.decoded_name,
+                exc_info=True,
+            )
 
     def _dnssec_enable(self, zone):
         zone_name = zone.name[:-1]
         self.log.info(
-            '_dnssec_enable: enabling DNSSEC for %s, waiting up to %ds',
+            '_dnssec_enable: enabling DNSSEC for %s, waiting up to %ss',
             zone.decoded_name,
             self.dnssec_timeout,
         )
         poller = self._dnssec_client.dnssec_configs.begin_create_or_update(
             self._resource_group, zone_name
         )
-        config = self._dnssec_wait(poller, zone, 'enable')
-        ds = self._dnssec_keys_from_config(config)['ds']
-        if not ds:
-            self.log.warning(
-                '_dnssec_enable: %s is signed but Azure returned no DS data '
-                'yet, retrieve it later',
-                zone.decoded_name,
-            )
-            return
-        self.log.info(
-            '_dnssec_enable: %s is signed. Validation starts once the parent '
-            'zone has a DS record for it, add one of these at the '
-            'registrar or parent:',
-            zone.decoded_name,
-        )
-        for value in ds:
-            self.log.info(
-                '_dnssec_enable:   %s DS %s %s %s %s',
-                zone.decoded_name,
-                value['key_tag'],
-                value['algorithm'],
-                value['digest_type'],
-                value['digest'],
-            )
+        if self._dnssec_wait(poller, zone, 'enable'):
+            self._dnssec_log_ds(zone)
 
-    def _dnssec_disable(self, zone):
+    def _dnssec_stop_signing(self, zone):
         zone_name = zone.name[:-1]
         self.log.info(
-            '_dnssec_disable: disabling DNSSEC for %s, waiting up to %ds',
+            '_dnssec_stop_signing: disabling DNSSEC for %s, waiting up to '
+            '%ss',
             zone.decoded_name,
             self.dnssec_timeout,
         )
         poller = self._dnssec_client.dnssec_configs.begin_delete(
             self._resource_group, zone_name
         )
-        self._dnssec_wait(poller, zone, 'disable')
-        self.log.info(
-            '_dnssec_disable: %s is no longer signed', zone.decoded_name
-        )
+        if self._dnssec_wait(poller, zone, 'disable'):
+            self.log.info(
+                '_dnssec_stop_signing: %s is no longer signed',
+                zone.decoded_name,
+            )
 
     def _apply(self, plan):
         # Creates the zone when needed and applies the record changes first,
         # so a zone that doesn't exist yet can be signed and a DNSSEC timeout
-        # doesn't hold up the records.
+        # doesn't hold up the records. Plan.meta only exists in octoDNS 1.11
+        # and later.
         super()._apply(plan)
-        dnssec = (plan.meta or {}).get('dnssec')
-        if dnssec:
-            if dnssec['enabled']['desired']:
-                self._dnssec_enable(plan.desired)
-            else:
-                self._dnssec_disable(plan.desired)
+        dnssec = (getattr(plan, 'meta', None) or {}).get('dnssec')
+        if not dnssec:
+            return
+        operations = {
+            self.DNSSEC_OP_ENABLE: self._dnssec_enable,
+            self.DNSSEC_OP_STOP_SIGNING: self._dnssec_stop_signing,
+        }
+        for operation in dnssec['operations']:
+            try:
+                fn = operations[operation]
+            except KeyError:
+                # withdraw_ds isn't something Azure can do,
+                # SUPPORTS_DNSSEC_DS_WITHDRAWAL is False
+                raise AzureException(
+                    f'{plan.desired.decoded_name}: unsupported DNSSEC '
+                    f'operation {operation}'
+                )
+            fn(plan.desired)
 
 
 class AzurePrivateProvider(AzureBaseProvider):
