@@ -2132,16 +2132,29 @@ class AzureProvider(AzureBaseProvider):
             # Azure doesn't report a key's state, and role follows from the
             # flags, 257 for the KSK and 256 for the ZSK, which is what core
             # infers when it's left out
-            keys.append(
-                {
-                    'dnskey': {
-                        'flags': key.flags,
-                        'protocol': key.protocol,
-                        'algorithm': key.security_algorithm_type,
-                        'public_key': key.public_key,
-                    }
+            entry = {
+                'dnskey': {
+                    'flags': key.flags,
+                    'protocol': key.protocol,
+                    'algorithm': key.security_algorithm_type,
+                    'public_key': key.public_key,
                 }
-            )
+            }
+            # Azure's own DS for the key, which core checks against the
+            # DNSKEY. Only the KSK has any.
+            ds = [
+                {
+                    'key_tag': key.key_tag,
+                    'algorithm': key.security_algorithm_type,
+                    'digest_type': info.digest_algorithm_type,
+                    'digest': info.digest_value,
+                }
+                for info in key.delegation_signer_info or []
+                if info.digest_value
+            ]
+            if ds:
+                entry['ds'] = ds
+            keys.append(entry)
         return keys
 
     def _dnssec_wait(self, poller, zone, action):

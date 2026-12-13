@@ -39,7 +39,7 @@ from azure.mgmt.trafficmanager.models import (
 )
 from msrestazure.azure_exceptions import CloudError
 
-from octodns.provider import SupportsException
+from octodns.provider import ProviderException, SupportsException
 from octodns.provider.base import BaseProvider, Plan
 from octodns.record import Create, Delete, Record, Update
 from octodns.zone import Zone
@@ -5135,8 +5135,44 @@ class TestAzureDnssec(TestCase):
                         'protocol': 3,
                         'algorithm': 13,
                         'public_key': self.KSK,
-                    }
+                    },
+                    'ds': [
+                        {
+                            'key_tag': 61465,
+                            'algorithm': 13,
+                            'digest_type': 2,
+                            'digest': self.KSK_DS_DIGEST,
+                        }
+                    ],
                 },
+            ],
+            provider._dnssec_keys(zone),
+        )
+
+        # DS info without a digest is left out, and so is ds when nothing's
+        # left
+        get.return_value = self._config(
+            signing_keys=[
+                {
+                    'delegationSignerInfo': [{'digestAlgorithmType': 2}],
+                    'flags': 257,
+                    'keyTag': 61465,
+                    'publicKey': self.KSK,
+                    'securityAlgorithmType': 13,
+                    'protocol': 3,
+                }
+            ]
+        )
+        self.assertEqual(
+            [
+                {
+                    'dnskey': {
+                        'flags': 257,
+                        'protocol': 3,
+                        'algorithm': 13,
+                        'public_key': self.KSK,
+                    }
+                }
             ],
             provider._dnssec_keys(zone),
         )
@@ -5172,8 +5208,10 @@ class TestAzureDnssec(TestCase):
         )
 
         ksk, zsk = provider.dnssec_keys(zone)
-        # core's key tags and DS match what Azure reports
+        # core's key tags and DS match what Azure reports, core checked
+        # Azure's DS against the DNSKEY
         self.assertEqual(61465, ksk['key_tag'])
+        self.assertEqual(13, ksk['algorithm'])
         self.assertEqual('ksk', ksk['role'])
         self.assertIsNone(ksk['state'])
         self.assertEqual(
@@ -5181,8 +5219,22 @@ class TestAzureDnssec(TestCase):
             [ds.to_rdata_text().upper() for ds in ksk['ds']],
         )
         self.assertEqual(59408, zsk['key_tag'])
+        self.assertEqual(13, zsk['algorithm'])
         self.assertEqual('zsk', zsk['role'])
         self.assertEqual([], zsk['ds'])
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_dnssec_keys_ds_mismatch(self):
+        provider = self._get_provider()
+        zone = self._zone(provider=provider)
+        config = self._signed_config()
+        # Azure's DS for the KSK doesn't match its DNSKEY
+        config.signing_keys[1].delegation_signer_info[0].digest_value = '0' * 64
+        self.dnssec_client.dnssec_configs.get.return_value = config
+        with self.assertRaises(ProviderException) as ctx:
+            provider.dnssec_keys(zone)
+        self.assertIn("doesn't match its dnskey", str(ctx.exception))
 
     def test_apply_enable(self):
         provider = self._get_provider(dnssec_timeout=42)
