@@ -2117,52 +2117,32 @@ class AzureProvider(AzureBaseProvider):
             'provider_state': provider_state,
         }
 
-    @staticmethod
-    def _dnssec_keys_from_config(config):
-        dnskeys = []
-        ds = []
-        for key in config.signing_keys or []:
-            dnskeys.append(
-                {
-                    'flags': key.flags,
-                    'protocol': key.protocol,
-                    'algorithm': key.security_algorithm_type,
-                    'public_key': key.public_key,
-                }
-            )
-            for info in key.delegation_signer_info or []:
-                ds.append(
-                    {
-                        'key_tag': key.key_tag,
-                        'algorithm': key.security_algorithm_type,
-                        'digest_type': info.digest_algorithm_type,
-                        'digest': info.digest_value,
-                    }
-                )
-        return {'dnskeys': dnskeys, 'ds': ds}
-
-    def dnssec_keys(self, zone):
-        '''Prototype read-only export of a zone's DNSSEC key data.
-
-        :param zone: The zone to export keys for.
-        :type  zone: octodns.zone.Zone
-
-        :return: None when the zone doesn't exist or isn't signed. Otherwise a
-                 dict with ``dnskeys``, a list of DNSKEY RDATA dicts with
-                 ``flags``, ``protocol``, ``algorithm`` and ``public_key``,
-                 and ``ds``, a list of DS RDATA dicts with ``key_tag``,
-                 ``algorithm``, ``digest_type`` and ``digest``, the fields
-                 ``octodns.record.ds.DsValue`` takes. Both lists are empty
-                 while Azure is still signing the zone.
-        :rtype: dict or None
-        '''
+    def _dnssec_keys(self, zone):
         zone_name = zone.name[:-1]
         if self._check_zone(zone_name) is None:
-            return None
+            return []
         config = self._dnssec_config(zone_name)
         if config is None:
-            return None
-        return self._dnssec_keys_from_config(config)
+            return []
+        keys = []
+        for key in config.signing_keys or []:
+            if not key.public_key:
+                # still being generated
+                continue
+            # Azure doesn't report a key's state, and role follows from the
+            # flags, 257 for the KSK and 256 for the ZSK, which is what core
+            # infers when it's left out
+            keys.append(
+                {
+                    'dnskey': {
+                        'flags': key.flags,
+                        'protocol': key.protocol,
+                        'algorithm': key.security_algorithm_type,
+                        'public_key': key.public_key,
+                    }
+                }
+            )
+        return keys
 
     def _dnssec_wait(self, poller, zone, action):
         '''Waits up to dnssec_timeout for the operation. Returns True when it
@@ -2184,41 +2164,6 @@ class AzureProvider(AzureBaseProvider):
         poller.result()
         return True
 
-    def _dnssec_log_ds(self, zone):
-        # Best effort, a failure here mustn't fail the apply
-        try:
-            keys = self.dnssec_keys(zone)
-            ds = keys['ds'] if keys else []
-            if not ds:
-                self.log.warning(
-                    '_dnssec_log_ds: %s is signed but Azure returned no DS '
-                    'data yet, retrieve it later',
-                    zone.decoded_name,
-                )
-                return
-            self.log.info(
-                '_dnssec_log_ds: %s is signed. Once this provider is serving '
-                'the zone\'s delegation, add one of these DS records at the '
-                'registrar or parent to turn on validation:',
-                zone.decoded_name,
-            )
-            for value in ds:
-                self.log.info(
-                    '_dnssec_log_ds:   %s DS %s %s %s %s',
-                    zone.decoded_name,
-                    value['key_tag'],
-                    value['algorithm'],
-                    value['digest_type'],
-                    value['digest'],
-                )
-        except Exception:
-            self.log.warning(
-                '_dnssec_log_ds: failed to retrieve DS records for %s, '
-                'retrieve them later',
-                zone.decoded_name,
-                exc_info=True,
-            )
-
     def _dnssec_enable(self, zone):
         zone_name = zone.name[:-1]
         self.log.info(
@@ -2229,8 +2174,10 @@ class AzureProvider(AzureBaseProvider):
         poller = self._dnssec_client.dnssec_configs.begin_create_or_update(
             self._resource_group, zone_name
         )
-        if self._dnssec_wait(poller, zone, 'enable'):
-            self._dnssec_log_ds(zone)
+        self._dnssec_wait(poller, zone, 'enable')
+        # core's, best effort. If the enable is still running Azure has no
+        # keys yet and it says the DS records can be retrieved later.
+        self._dnssec_log_ds(zone)
 
     def _dnssec_stop_signing(self, zone):
         zone_name = zone.name[:-1]
