@@ -2111,6 +2111,16 @@ class AzureProvider(AzureBaseProvider):
                 provider_state,
             )
             signing, in_progress = None, True
+        if signing is None and not in_progress:
+            # Core plans the configured operation again on every sync while
+            # this lasts, say so each time so a repeating failure is visible
+            self.log.warning(
+                '_dnssec_state: %s DNSSEC configuration is %s at Azure, '
+                'planning the configured DNSSEC operation again. If this '
+                'repeats, check the zone in Azure',
+                zone.decoded_name,
+                provider_state,
+            )
         return {
             'signing': signing,
             'in_progress': in_progress,
@@ -2124,14 +2134,22 @@ class AzureProvider(AzureBaseProvider):
         config = self._dnssec_config(zone_name)
         if config is None:
             return []
+        signing, _ = self._DNSSEC_PROVISIONING_STATES.get(
+            config.provisioning_state, (None, True)
+        )
+        if signing is not True:
+            # Not signing, or not known to be. While Creating, Azure returns
+            # an empty signingKeys list anyway.
+            return []
+        # The API has no per-key status, signingKeys is just the zone's keys,
+        # so state is left out. They're taken to all be in the DNSKEY RRset.
         keys = []
         for key in config.signing_keys or []:
             if not key.public_key:
                 # still being generated
                 continue
-            # Azure doesn't report a key's state, and role follows from the
-            # flags, 257 for the KSK and 256 for the ZSK, which is what core
-            # infers when it's left out
+            # role follows from the flags, 257 for the KSK and 256 for the
+            # ZSK, which is what core infers when it's left out
             entry = {
                 'dnskey': {
                     'flags': key.flags,

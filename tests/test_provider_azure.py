@@ -4989,14 +4989,27 @@ class TestAzureDnssec(TestCase):
             ('Canceled', None, False),
         ):
             get.return_value = self._config(provider_state)
-            self.assertEqual(
-                {
-                    'signing': signing,
-                    'in_progress': in_progress,
-                    'provider_state': provider_state,
-                },
-                provider._dnssec_state(zone),
-            )
+            with self.assertLogs(provider.log, level='DEBUG') as logs:
+                provider.log.debug('marker')
+                self.assertEqual(
+                    {
+                        'signing': signing,
+                        'in_progress': in_progress,
+                        'provider_state': provider_state,
+                    },
+                    provider._dnssec_state(zone),
+                )
+            warnings = [o for o in logs.output if o.startswith('WARNING')]
+            if signing is None:
+                # warned about every time, core retries every sync
+                self.assertEqual(1, len(warnings))
+                self.assertIn(
+                    f'DNSSEC configuration is {provider_state} at Azure, '
+                    'planning the configured DNSSEC operation again',
+                    warnings[0],
+                )
+            else:
+                self.assertEqual([], warnings)
             # observed state doesn't depend on intent
             disabled = self._zone(enabled=False, provider=provider)
             self.assertEqual(
@@ -5183,9 +5196,35 @@ class TestAzureDnssec(TestCase):
         get.return_value = self._config('Creating')
         self.assertEqual([], provider._dnssec_keys(zone))
 
+        # no keys unless the zone is signing, whatever Azure lists
+        signed = self._signed_config()
+        for provider_state in (
+            'Creating',
+            'Failed',
+            'Canceled',
+            'Migrating',
+            None,
+        ):
+            get.return_value = self._config(
+                provider_state,
+                signed.serialize(keep_readonly=True)['properties'][
+                    'signingKeys'
+                ],
+            )
+            self.assertEqual([], provider._dnssec_keys(zone))
+        # still signing while it's being deleted or updated
+        for provider_state in ('Deleting', 'Updating'):
+            get.return_value = self._config(
+                provider_state,
+                signed.serialize(keep_readonly=True)['properties'][
+                    'signingKeys'
+                ],
+            )
+            self.assertEqual(2, len(provider._dnssec_keys(zone)))
+
         # a key without its public key yet is left out
         get.return_value = self._config(
-            'Creating',
+            'Succeeded',
             [
                 {'flags': 256, 'protocol': 3, 'securityAlgorithmType': 13},
                 {
@@ -5278,6 +5317,26 @@ class TestAzureDnssec(TestCase):
         with self.assertLogs(provider.log, level='WARNING') as logs:
             provider.apply(self._plan(zone, ['enable']))
         self.assertIn('DS records not logged', logs.output[0])
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_apply_enable_timeout_ds_not_ready(self):
+        provider = self._get_provider(dnssec_timeout=5)
+        zone = self._zone(provider=provider)
+        dnssec_configs = self.dnssec_client.dnssec_configs
+        dnssec_configs.begin_create_or_update.return_value = self._poller(
+            done=False, status='InProgress'
+        )
+        # Azure is still creating the keys
+        dnssec_configs.get.return_value = self._config('Creating', [])
+
+        with self.assertLogs(provider.log, level='INFO') as logs:
+            provider.apply(self._plan(zone, ['enable']))
+        output = '\n'.join(logs.output)
+        self.assertIn('still waiting for Azure to enable DNSSEC', output)
+        self.assertIn('not ready to publish at the parent', output)
+        self.assertIn('octodns-dnssec', output)
+        self.assertNotIn(' 13 2 ', output)
 
     def test_apply_enable_new_zone(self):
         provider = self._get_provider()
