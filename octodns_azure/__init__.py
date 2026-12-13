@@ -2115,9 +2115,10 @@ class AzureProvider(AzureBaseProvider):
             # Core plans the configured operation again on every sync while
             # this lasts, say so each time so a repeating failure is visible
             self.log.warning(
-                '_dnssec_state: %s DNSSEC configuration is %s at Azure, '
-                'planning the configured DNSSEC operation again. If this '
-                'repeats, check the zone in Azure',
+                '_dnssec_state: %s DNSSEC configuration is %s at Azure, its '
+                'signing state is unknown. Each sync plans the configured '
+                'DNSSEC operation again; if this keeps appearing, check the '
+                'zone\'s DNSSEC configuration in Azure',
                 zone.decoded_name,
                 provider_state,
             )
@@ -2139,7 +2140,10 @@ class AzureProvider(AzureBaseProvider):
         )
         if signing is not True:
             # Not signing, or not known to be. While Creating, Azure returns
-            # an empty signingKeys list anyway.
+            # an empty signingKeys list anyway. After a failed or canceled
+            # operation, any keys Azure lists may not be in the served DNSKEY
+            # RRset, and with no per-key status there's no way to say so, so
+            # none are reported until the zone is known to be signing.
             return []
         # The API has no per-key status, signingKeys is just the zone's keys,
         # so state is left out. They're taken to all be in the DNSKEY RRset.

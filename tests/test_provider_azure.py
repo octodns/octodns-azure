@@ -5004,8 +5004,9 @@ class TestAzureDnssec(TestCase):
                 # warned about every time, core retries every sync
                 self.assertEqual(1, len(warnings))
                 self.assertIn(
-                    f'DNSSEC configuration is {provider_state} at Azure, '
-                    'planning the configured DNSSEC operation again',
+                    f'DNSSEC configuration is {provider_state} at Azure, its '
+                    'signing state is unknown. Each sync plans the configured '
+                    'DNSSEC operation again',
                     warnings[0],
                 )
             else:
@@ -5028,6 +5029,8 @@ class TestAzureDnssec(TestCase):
                     },
                     provider._dnssec_state(zone),
                 )
+            # only that, nothing is planned while it's held
+            self.assertEqual(1, len(logs.output))
             self.assertIn(
                 f'unrecognized DNSSEC provisioning state {provider_state}',
                 logs.output[0],
