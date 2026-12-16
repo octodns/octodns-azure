@@ -2079,8 +2079,10 @@ class AzureProvider(AzureBaseProvider):
         'Canceled': (None, False),
     }
 
-    # Operation names from core's BaseProvider.DNSSEC_OP_*, spelled out so
-    # this module doesn't need a core release that defines them. withdraw_ds
+    # Values of core's DnssecOperation, spelled out so this module doesn't
+    # need a core release that defines it. Its members are str subclasses
+    # that compare and hash as these strings, so they work as keys here.
+    # withdraw_ds
     # isn't something Azure can do, SUPPORTS_DNSSEC_DS_WITHDRAWAL is False.
     _DNSSEC_OPERATIONS = {
         'enable': '_dnssec_enable',

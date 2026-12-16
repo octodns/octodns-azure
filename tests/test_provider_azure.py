@@ -5393,6 +5393,47 @@ class TestAzureDnssec(TestCase):
             ],
         )
 
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_plan_and_apply_core_operations(self):
+        provider = self._get_provider()
+        provider._azure_zones.add('unit.tests')
+        self.dns_client.record_sets.list_by_dns_zone.return_value = []
+        dnssec_configs = self.dnssec_client.dnssec_configs
+        dnssec_configs.begin_create_or_update.return_value = self._poller()
+        dnssec_configs.begin_delete.return_value = self._poller()
+
+        for enabled, state, begin in (
+            (True, None, dnssec_configs.begin_create_or_update),
+            (False, self._signed_config(), dnssec_configs.begin_delete),
+        ):
+            if state is None:
+                dnssec_configs.get.side_effect = ResourceNotFoundError(
+                    'DNSSEC is not enabled'
+                )
+            else:
+                dnssec_configs.get.side_effect = None
+                dnssec_configs.get.return_value = state
+            desired = Zone('unit.tests.', [], dnssec={'enabled': enabled})
+            plan = provider.plan(desired)
+            # core plans DnssecOperation members, not plain strings
+            (operation,) = plan.meta['dnssec']['operations']
+            self.assertIsNot(str, type(operation))
+
+            # the ownership and meta processors keep only core's DNSSEC meta
+            # when they rebuild a plan
+            narrowed = Plan(
+                plan.existing,
+                plan.desired,
+                plan.changes,
+                plan.exists,
+                meta=plan.dnssec_meta,
+            )
+            dnssec_configs.get.side_effect = None
+            dnssec_configs.get.return_value = self._signed_config()
+            provider.apply(narrowed)
+            begin.assert_called_once_with('mock_rg', 'unit.tests')
+
     def test_apply_unsupported_operation(self):
         provider = self._get_provider()
         zone = self._zone(provider=provider)
