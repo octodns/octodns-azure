@@ -26,7 +26,7 @@ from azure.mgmt.dns.models import (
     TxtRecord,
 )
 from azure.mgmt.dns.models import Zone as AzureZone
-from azure.mgmt.dns.v2023_07_01_preview.models import DnssecConfig
+from azure.mgmt.dns.v2023_07_01_preview import models as preview_models
 from azure.mgmt.privatedns.models import PrivateZone as AzurePrivateZone
 from azure.mgmt.trafficmanager.models import (
     AlwaysServe,
@@ -1050,8 +1050,13 @@ class TestAzureDnsProvider(TestCase):
             strict_supports=False,
         )
 
-        # Fetch the client to force it to load the creds
+        # Fetch the clients to force them to load the creds, while
+        # DnsManagementClient is patched so neither is a real client
         provider.dns_client
+        provider._dnssec_client
+        # no DS record sets unless a test says otherwise, both clients are
+        # the same mock here
+        provider._dnssec_client.record_sets.list_by_type.return_value = []
 
         # set critical functions to return properly
         tm_list = provider._tm_client.profiles.list_by_resource_group
@@ -4865,6 +4870,7 @@ class TestAzureDnssec(TestCase):
         self.dns_client = Mock(name='dns_client')
         self.dnssec_client = Mock(name='dnssec_client')
         self.dns_client.zones.list_by_resource_group.return_value = []
+        self.dnssec_client.record_sets.list_by_type.return_value = []
         mock_client.side_effect = [self.dns_client, self.dnssec_client]
         provider = AzureProvider(
             'mock_id',
@@ -4878,6 +4884,8 @@ class TestAzureDnssec(TestCase):
         )
         self.assertIs(self.dns_client, provider.dns_client)
         self.assertIs(self.dnssec_client, provider._dnssec_client)
+        # while TrafficManagerManagementClient is patched, so it's a mock
+        provider._tm_client.profiles.list_by_resource_group.return_value = []
         # cached
         self.assertIs(self.dnssec_client, provider._dnssec_client)
         self.mock_client = mock_client
@@ -4900,7 +4908,7 @@ class TestAzureDnssec(TestCase):
         properties = {'provisioningState': state}
         if signing_keys is not None:
             properties['signingKeys'] = signing_keys
-        return DnssecConfig.deserialize(
+        return preview_models.DnssecConfig.deserialize(
             {'name': 'default', 'properties': properties}
         )
 
@@ -5504,3 +5512,193 @@ class TestAzureDnssec(TestCase):
 
         dnssec_configs.begin_create_or_update.assert_not_called()
         dnssec_configs.begin_delete.assert_not_called()
+
+    def _ds_record_set(self, name, values, ttl=3600):
+        return preview_models.RecordSet.deserialize(
+            {
+                'name': name,
+                'type': 'Microsoft.Network/dnszones/DS',
+                'properties': {
+                    'TTL': ttl,
+                    'DSRecords': [
+                        {
+                            'keyTag': key_tag,
+                            'algorithm': algorithm,
+                            'digest': {
+                                'algorithmType': digest_type,
+                                'value': digest,
+                            },
+                        }
+                        for key_tag, algorithm, digest_type, digest in values
+                    ],
+                },
+            }
+        )
+
+    def _ds_record(self, zone, values=None):
+        values = values or [(61465, 13, 2, self.KSK_DS_DIGEST)]
+        return Record.new(
+            zone,
+            'sub',
+            {
+                'type': 'DS',
+                'ttl': 3600,
+                'values': [
+                    {
+                        'key_tag': key_tag,
+                        'algorithm': algorithm,
+                        'digest_type': digest_type,
+                        'digest': digest,
+                    }
+                    for key_tag, algorithm, digest_type, digest in values
+                ],
+            },
+        )
+
+    def test_ds_supports(self):
+        self.assertIn('DS', AzureProvider.SUPPORTS)
+        # Azure private zones don't have DS record sets
+        self.assertNotIn('DS', AzurePrivateProvider.SUPPORTS)
+
+    def test_ds_populate(self):
+        provider = self._get_provider()
+        a = RecordSet(
+            name='a', ttl=60, a_records=[ARecord(ipv4_address='1.2.3.4')]
+        )
+        # name and type are read-only in the SDK model
+        a.name = 'a'
+        a.type = 'Microsoft.Network/dnszones/A'
+        # in case the default API version ever lists a DS record set, it's
+        # ignored there and read from the preview client
+        stray = RecordSet(name='sub', ttl=60)
+        stray.name = 'sub'
+        stray.type = 'Microsoft.Network/dnszones/DS'
+        self.dns_client.record_sets.list_by_dns_zone.return_value = [a, stray]
+        list_by_type = self.dnssec_client.record_sets.list_by_type
+        list_by_type.return_value = [
+            self._ds_record_set(
+                'sub',
+                [(61465, 13, 2, self.KSK_DS_DIGEST), (61465, 13, 4, 'AB' * 48)],
+            )
+        ]
+
+        zone = Zone('unit.tests.', [])
+        self.assertTrue(provider.populate(zone))
+        list_by_type.assert_called_once_with('mock_rg', 'unit.tests', 'DS', 100)
+        records = {(r.name, r._type): r for r in zone.records}
+        self.assertEqual({('a', 'A'), ('sub', 'DS')}, set(records))
+        ds = records[('sub', 'DS')]
+        self.assertEqual(3600, ds.ttl)
+        self.assertEqual(
+            [
+                (61465, 13, 2, self.KSK_DS_DIGEST.lower()),
+                (61465, 13, 4, 'ab' * 48),
+            ],
+            [
+                (v.key_tag, v.algorithm, v.digest_type, v.digest)
+                for v in ds.values
+            ],
+        )
+
+        # the same record from config has no changes against it, even
+        # though Azure's digest is upper case
+        desired = Zone('unit.tests.', [])
+        desired.add_record(
+            self._ds_record(
+                desired,
+                [(61465, 13, 2, self.KSK_DS_DIGEST), (61465, 13, 4, 'AB' * 48)],
+            )
+        )
+        self.assertEqual([], ds.changes(desired.records.pop(), provider) or [])
+
+    def test_ds_populate_missing_zone(self):
+        provider = self._get_provider()
+        self.dns_client.record_sets.list_by_dns_zone.return_value = []
+        self.dnssec_client.record_sets.list_by_type.side_effect = (
+            ResourceNotFoundError('zone not found')
+        )
+        self.assertFalse(provider.populate(Zone('unit.tests.', [])))
+
+    def test_ds_apply(self):
+        provider = self._get_provider()
+        zone = self._zone(provider=provider)
+        record = self._ds_record(zone)
+        dnssec_record_sets = self.dnssec_client.record_sets
+
+        provider.apply(Plan(zone, zone, [Create(record)], True))
+        dnssec_record_sets.create_or_update.assert_called_once()
+        kwargs = dnssec_record_sets.create_or_update.call_args.kwargs
+        self.assertEqual('sub', kwargs['relative_record_set_name'])
+        self.assertEqual('DS', kwargs['record_type'])
+        params = kwargs['parameters']
+        self.assertEqual(3600, params['ttl'])
+        (value,) = params['ds_records']
+        self.assertIsInstance(value, preview_models.DsRecord)
+        self.assertEqual(61465, value.key_tag)
+        self.assertEqual(13, value.algorithm)
+        self.assertEqual(2, value.digest.algorithm_type)
+        self.assertEqual(self.KSK_DS_DIGEST.lower(), value.digest.value)
+
+        # update
+        dnssec_record_sets.reset_mock()
+        new = self._ds_record(zone, [(61465, 13, 4, 'cd' * 48)])
+        provider.apply(Plan(zone, zone, [Update(record, new)], True))
+        kwargs = dnssec_record_sets.create_or_update.call_args.kwargs
+        (value,) = kwargs['parameters']['ds_records']
+        self.assertEqual(4, value.digest.algorithm_type)
+
+        # delete
+        dnssec_record_sets.reset_mock()
+        provider.apply(Plan(zone, zone, [Delete(record)], True))
+        dnssec_record_sets.delete.assert_called_once_with(
+            'mock_rg', 'unit.tests', 'sub', 'DS'
+        )
+
+        # none of it went through the default API version
+        self.dns_client.record_sets.create_or_update.assert_not_called()
+        self.dns_client.record_sets.delete.assert_not_called()
+
+    def test_ds_apply_order(self):
+        provider = self._get_provider()
+        zone = self._zone(provider=provider)
+        ds = self._ds_record(zone)
+        ns = Record.new(
+            zone,
+            'sub',
+            {'type': 'NS', 'ttl': 3600, 'value': 'ns1.child.example.com.'},
+        )
+        order = Mock()
+        order.attach_mock(self.dns_client.record_sets, 'default')
+        order.attach_mock(self.dnssec_client.record_sets, 'preview')
+
+        def calls():
+            return [
+                c[0]
+                for c in order.mock_calls
+                if c[0].split('.')[-1] in ('create_or_update', 'delete')
+            ]
+
+        # a new delegation, the plan orders DS before NS but its NS goes
+        # first
+        provider.apply(Plan(zone, zone, [Create(ds), Create(ns)], True))
+        self.assertEqual(
+            ['default.create_or_update', 'preview.create_or_update'], calls()
+        )
+
+        # removing it, the DS goes first
+        order.reset_mock()
+        provider.apply(Plan(zone, zone, [Delete(ns), Delete(ds)], True))
+        self.assertEqual(['preview.delete', 'default.delete'], calls())
+
+    def test_ds_params_single_value(self):
+        zone = Zone('unit.tests.', [])
+        record = self._ds_record(zone)
+        # a single value comes as value, several as values
+        self.assertIn('value', record.data)
+        ar = _AzureRecord('mock_rg', record)
+        params = ar._params_for_DS(
+            {'values': [record.data['value']]},
+            'ds_records',
+            preview_models.DsRecord,
+        )
+        self.assertEqual(ar.params['ds_records'], params['ds_records'])

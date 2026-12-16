@@ -91,7 +91,9 @@ For management of DNS zones on [Azure Private DNS](https://learn.microsoft.com/e
 
 #### Records
 
-AzureProvider supports A, AAAA, CAA, CNAME, MX, NS, PTR, SRV, and TXT
+AzureProvider supports A, AAAA, CAA, CNAME, DS, MX, NS, PTR, SRV, and TXT. AzurePrivateProvider supports the same types except DS.
+
+Azure only has DS record sets in its `2023-07-01-preview` API version, so AzureProvider reads and writes DS record sets through that version and every other type through its default version. Listing a zone's records takes one extra request for its DS record sets.
 
 #### Root NS Records
 

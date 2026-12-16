@@ -6,6 +6,7 @@ from collections import defaultdict
 from copy import deepcopy
 from functools import reduce
 from ipaddress import ip_address, ip_network
+from itertools import chain
 from logging import DEBUG, getLogger
 
 from azure.core.exceptions import ResourceNotFoundError
@@ -24,6 +25,7 @@ from azure.mgmt.dns.models import (
     TxtRecord,
     Zone,
 )
+from azure.mgmt.dns.v2023_07_01_preview.models import Digest, DsRecord
 from azure.mgmt.privatedns import PrivateDnsManagementClient
 from azure.mgmt.privatedns.models import PrivateZone
 from azure.mgmt.trafficmanager import TrafficManagerManagementClient
@@ -105,6 +107,8 @@ class _AzureRecord(object):
         'NS': NsRecord,
         'PTR': PtrRecord,
         'TXT': TxtRecord,
+        # Only in the 2023-07-01-preview API, see AzureProvider._record_sets
+        'DS': DsRecord,
     }
 
     def __init__(
@@ -256,6 +260,24 @@ class _AzureRecord(object):
         except KeyError:
             values = [data['value']]
         return {key_name: [azure_class(ptrdname=v) for v in values]}
+
+    def _params_for_DS(self, data, key_name, azure_class):
+        try:
+            values = data['values']
+        except KeyError:
+            values = [data['value']]
+        return {
+            key_name: [
+                azure_class(
+                    key_tag=v['key_tag'],
+                    algorithm=v['algorithm'],
+                    digest=Digest(
+                        algorithm_type=v['digest_type'], value=v['digest']
+                    ),
+                )
+                for v in values
+            ]
+        }
 
     def _params_for_TXT(self, data, key_name, azure_class):
         params = []
@@ -924,14 +946,21 @@ class AzureBaseProvider(BaseProvider):
         Helps avoid problems in updating
             - a CNAME record into an A record.
             - an A record into a CNAME record.
+
+        A DS record belongs with the NS record of the same delegation, so DS
+        deletes go before other deletes and DS creates and updates after the
+        rest, in case Azure won't have a DS without its NS.
         '''
 
-        for change in changes:
+        def is_ds(change):
+            return change.record._type == 'DS'
+
+        for change in sorted(changes, key=lambda c: not is_ds(c)):
             class_name = change.__class__.__name__
             if class_name == 'Delete':
                 self._apply_Delete(change)
 
-        for change in changes:
+        for change in sorted(changes, key=is_ds):
             class_name = change.__class__.__name__
             if class_name == 'Delete':
                 continue
@@ -1004,6 +1033,9 @@ class AzureProvider(AzureBaseProvider):
     SUPPORTS_DYNAMIC = True
     SUPPORTS_DYNAMIC_SUBNETS = True
     SUPPORTS_DNSSEC = True
+    # DS record sets only exist in the 2023-07-01-preview API, they're read
+    # and written through _dnssec_client, see _record_sets
+    SUPPORTS = AzureBaseProvider.SUPPORTS | {'DS'}
 
     def __init__(self, *args, dnssec_timeout=900, **kwargs):
         super().__init__(*args, **kwargs)
@@ -1039,9 +1071,9 @@ class AzureProvider(AzureBaseProvider):
     @property
     def _dnssec_client(self):
         # A second client pinned to the one API version that has DNSSEC
-        # operations. The multi-API client stores the API version on its
-        # shared config each time an operation group is accessed, so mixing
-        # versions on dns_client isn't safe.
+        # operations and DS record sets. The multi-API client stores the API
+        # version on its shared config each time an operation group is
+        # accessed, so mixing versions on dns_client isn't safe.
         if self.__dnssec_client is None:
             self.__dnssec_client = DnsManagementClient(
                 credential=self._client_credential,
@@ -1072,9 +1104,28 @@ class AzureProvider(AzureBaseProvider):
         create_zone = self.dns_client.zones.create_or_update
         return create_zone(self._resource_group, name, Zone(location='global'))
 
+    def _record_sets(self, record_type):
+        '''The record_sets operations for a record type. DS record sets only
+        exist in the 2023-07-01-preview API, every other type stays on the
+        default API version.'''
+        if record_type == 'DS':
+            return self._dnssec_client.record_sets
+        return self.dns_client.record_sets
+
     def _zone_records(self, resource_group, name, top):
-        return self.dns_client.record_sets.list_by_dns_zone(
+        # The default API version doesn't know DS record sets, so they're
+        # listed separately through the preview client. Both lists are lazy
+        # pagers, a missing zone raises ResourceNotFoundError when they're
+        # iterated, which populate catches.
+        records = self.dns_client.record_sets.list_by_dns_zone(
             resource_group, name, top
+        )
+        ds_records = self._record_sets('DS').list_by_type(
+            resource_group, name, 'DS', top
+        )
+        return chain(
+            (r for r in records if _parse_azure_type(r.type) != 'DS'),
+            ds_records,
         )
 
     def _populate_traffic_managers(self):
@@ -1907,7 +1958,7 @@ class AzureProvider(AzureBaseProvider):
             self._resource_group, record, traffic_manager=root_profile
         )
 
-        create = self.dns_client.record_sets.create_or_update
+        create = self._record_sets(ar.record_type).create_or_update
         create(
             resource_group_name=ar.resource_group,
             zone_name=ar.zone_name,
@@ -2021,7 +2072,7 @@ class AzureProvider(AzureBaseProvider):
                 self._resource_group, new, traffic_manager=profile
             )
 
-            update = self.dns_client.record_sets.create_or_update
+            update = self._record_sets(ar.record_type).create_or_update
             update(
                 resource_group_name=ar.resource_group,
                 zone_name=ar.zone_name,
@@ -2054,8 +2105,21 @@ class AzureProvider(AzureBaseProvider):
     def _delete_record(
         self, resource_group, zone_name, relative_record_set_name, record_type
     ):
-        delete = self.dns_client.record_sets.delete
+        delete = self._record_sets(record_type).delete
         delete(resource_group, zone_name, relative_record_set_name, record_type)
+
+    def _data_for_DS(self, azrecord):
+        return {
+            'values': [
+                {
+                    'key_tag': r.key_tag,
+                    'algorithm': r.algorithm,
+                    'digest_type': r.digest.algorithm_type,
+                    'digest': r.digest.value,
+                }
+                for r in azrecord.ds_records
+            ]
+        }
 
     def _dnssec_config(self, zone_name):
         '''Returns the zone's DNSSEC configuration, or None when the zone
