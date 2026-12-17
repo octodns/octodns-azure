@@ -4957,7 +4957,7 @@ class TestAzureDnssec(TestCase):
         return poller
 
     def _plan(self, zone, operations, state=None):
-        return Plan(
+        plan = Plan(
             zone,
             zone,
             [],
@@ -4970,6 +4970,12 @@ class TestAzureDnssec(TestCase):
                 }
             },
         )
+        # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+        if not hasattr(Plan, 'dnssec_meta'):
+            # released core's Plan has no dnssec_meta, set what core's would
+            # return so the apply tests run there too
+            plan.dnssec_meta = {'dnssec': plan.meta['dnssec']}
+        return plan
 
     def test_dnssec_state(self):
         provider = self._get_provider()
@@ -5500,6 +5506,25 @@ class TestAzureDnssec(TestCase):
         self.assertEqual(
             1, self.dns_client.record_sets.create_or_update.call_count
         )
+
+        # DNSSEC operations in the meta of a zone that doesn't configure
+        # dnssec.enabled are ignored, Plan.dnssec_meta is None for it
+        unconfigured = Zone('unit.tests.', [])
+        unconfigured.dnssec = {}
+        plan = Plan(
+            unconfigured,
+            unconfigured,
+            [],
+            True,
+            meta={
+                'dnssec': {
+                    'state': {'signing': False},
+                    'enabled': None,
+                    'operations': ['enable'],
+                }
+            },
+        )
+        provider.apply(plan)
 
         # octoDNS before 1.11, Plan has no meta at all
         plan = Mock(spec=['existing', 'desired', 'changes', 'exists'])

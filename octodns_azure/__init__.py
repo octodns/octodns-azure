@@ -2300,13 +2300,15 @@ class AzureProvider(AzureBaseProvider):
     def _apply(self, plan):
         # Creates the zone when needed and applies the record changes first,
         # so a zone that doesn't exist yet can be signed and a DNSSEC timeout
-        # doesn't hold up the records. Plan.meta only exists in octoDNS 1.11
-        # and later.
+        # doesn't hold up the records. Plan.dnssec_meta holds core's planned
+        # DNSSEC operations only when the desired zone configures
+        # dnssec.enabled, otherwise it's None. Released octoDNS without
+        # DNSSEC support has no Plan.dnssec_meta and never plans DNSSEC.
         super()._apply(plan)
-        dnssec = (getattr(plan, 'meta', None) or {}).get('dnssec')
-        if not dnssec:
+        dnssec_meta = getattr(plan, 'dnssec_meta', None)
+        if dnssec_meta is None:
             return
-        for operation in dnssec['operations']:
+        for operation in dnssec_meta['dnssec']['operations']:
             try:
                 fn = getattr(self, self._DNSSEC_OPERATIONS[operation])
             except KeyError:
