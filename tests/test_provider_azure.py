@@ -3,10 +3,10 @@
 #
 
 from logging import DEBUG, INFO, getLogger
-from unittest import TestCase
+from unittest import TestCase, skipIf
 from unittest.mock import Mock, call, patch
 
-from azure.core.exceptions import ResourceNotFoundError
+from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
 from azure.core.pipeline import PipelineContext, PipelineRequest
 from azure.core.pipeline.policies import HttpLoggingPolicy
 from azure.core.pipeline.transport import HttpRequest
@@ -26,6 +26,7 @@ from azure.mgmt.dns.models import (
     TxtRecord,
 )
 from azure.mgmt.dns.models import Zone as AzureZone
+from azure.mgmt.dns.v2023_07_01_preview import models as preview_models
 from azure.mgmt.privatedns.models import PrivateZone as AzurePrivateZone
 from azure.mgmt.trafficmanager.models import (
     AlwaysServe,
@@ -38,8 +39,8 @@ from azure.mgmt.trafficmanager.models import (
 )
 from msrestazure.azure_exceptions import CloudError
 
-from octodns.provider import SupportsException
-from octodns.provider.base import Plan
+from octodns.provider import ProviderException, SupportsException
+from octodns.provider.base import BaseProvider, Plan
 from octodns.record import Create, Delete, Record, Update
 from octodns.zone import Zone
 
@@ -56,6 +57,9 @@ from octodns_azure import (
     _profile_is_match,
     _root_traffic_manager_name,
 )
+
+# Released octoDNS core doesn't have DNSSEC support yet
+octodns_supports_dnssec = hasattr(BaseProvider, '_dnssec_state')
 
 
 class _DeferredResourceNotFoundPager:
@@ -1046,8 +1050,13 @@ class TestAzureDnsProvider(TestCase):
             strict_supports=False,
         )
 
-        # Fetch the client to force it to load the creds
+        # Fetch the clients to force them to load the creds, while
+        # DnsManagementClient is patched so neither is a real client
         provider.dns_client
+        provider._dnssec_client
+        # no DS record sets unless a test says otherwise, both clients are
+        # the same mock here
+        provider._dnssec_client.record_sets.list_by_type.return_value = []
 
         # set critical functions to return properly
         tm_list = provider._tm_client.profiles.list_by_resource_group
@@ -4849,3 +4858,872 @@ class TestPrivateAzureDnsProvider(TestCase):
         self.assertFalse(exists)
 
         self.assertEqual(len(zone.records), 0)
+
+
+class TestAzureDnssec(TestCase):
+    @patch('octodns_azure.TrafficManagerManagementClient')
+    @patch('octodns_azure.DnsManagementClient')
+    @patch('octodns_azure.ClientSecretCredential')
+    def _get_provider(self, mock_css, mock_client, mock_tm_client, **kwargs):
+        # separate mocks for the record client and the DNSSEC client so
+        # tests can tell which one was used
+        self.dns_client = Mock(name='dns_client')
+        self.dnssec_client = Mock(name='dnssec_client')
+        self.dns_client.zones.list_by_resource_group.return_value = []
+        self.dnssec_client.record_sets.list_by_type.return_value = []
+        mock_client.side_effect = [self.dns_client, self.dnssec_client]
+        provider = AzureProvider(
+            'mock_id',
+            'mock_sub',
+            'mock_rg',
+            directory_id='mock_directory',
+            client_id='mock_client',
+            key='mock_key',
+            strict_supports=False,
+            **kwargs,
+        )
+        self.assertIs(self.dns_client, provider.dns_client)
+        self.assertIs(self.dnssec_client, provider._dnssec_client)
+        # while TrafficManagerManagementClient is patched, so it's a mock
+        provider._tm_client.profiles.list_by_resource_group.return_value = []
+        # cached
+        self.assertIs(self.dnssec_client, provider._dnssec_client)
+        self.mock_client = mock_client
+        if not octodns_supports_dnssec:
+            # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+            provider._dnssec_log_ds = Mock()
+        return provider
+
+    def _zone(self, enabled=True, exists=True, provider=None):
+        if exists:
+            provider._azure_zones.add('unit.tests')
+        zone = Zone('unit.tests.', [])
+        # set directly, released octoDNS core's Zone doesn't take dnssec
+        zone.dnssec = {'enabled': enabled}
+        return zone
+
+    def _config(self, state='Succeeded', signing_keys=None):
+        # the SDK model's fields are read-only, so build it the way the SDK
+        # does, from the API's JSON
+        properties = {'provisioningState': state}
+        if signing_keys is not None:
+            properties['signingKeys'] = signing_keys
+        return preview_models.DnssecConfig.deserialize(
+            {'name': 'default', 'properties': properties}
+        )
+
+    # 64 byte ECDSA P-256 shaped public keys, with the key tags and SHA-256
+    # DS digests for unit.tests. computed independently from RFC 4034
+    ZSK = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw=='
+    KSK = 'QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+fw=='
+    KSK_DS_DIGEST = (
+        'C229401671848CAD33AC10B66B09740873EED819A6F9B5DD165395F0F66342CC'
+    )
+
+    def _signed_config(self):
+        # based on the 2023-07-01-preview GetDnssecConfig example
+        return self._config(
+            signing_keys=[
+                {
+                    'delegationSignerInfo': [],
+                    'flags': 256,
+                    'keyTag': 59408,
+                    'publicKey': self.ZSK,
+                    'securityAlgorithmType': 13,
+                    'protocol': 3,
+                },
+                {
+                    'delegationSignerInfo': [
+                        {
+                            'digestAlgorithmType': 2,
+                            'digestValue': self.KSK_DS_DIGEST,
+                            'record': f'61465 13 2 {self.KSK_DS_DIGEST}',
+                        }
+                    ],
+                    'flags': 257,
+                    'keyTag': 61465,
+                    'publicKey': self.KSK,
+                    'securityAlgorithmType': 13,
+                    'protocol': 3,
+                },
+            ]
+        )
+
+    def _poller(self, result=None, done=True, status='Succeeded'):
+        poller = Mock()
+        poller.done.return_value = done
+        poller.status.return_value = status
+        poller.result.return_value = result
+        return poller
+
+    def _plan(self, zone, operations, state=None):
+        plan = Plan(
+            zone,
+            zone,
+            [],
+            True,
+            meta={
+                'dnssec': {
+                    'state': state or {'signing': False},
+                    'enabled': True,
+                    'operations': operations,
+                }
+            },
+        )
+        # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+        if not hasattr(Plan, 'dnssec_meta'):
+            # released core's Plan has no dnssec_meta, set what core's would
+            # return so the apply tests run there too
+            plan.dnssec_meta = {'dnssec': plan.meta['dnssec']}
+        return plan
+
+    def test_dnssec_state(self):
+        provider = self._get_provider()
+        get = self.dnssec_client.dnssec_configs.get
+
+        # zone doesn't exist yet, no lookup
+        zone = self._zone(exists=False, provider=provider)
+        self.assertEqual({'signing': False}, provider._dnssec_state(zone))
+        get.assert_not_called()
+
+        zone = self._zone(provider=provider)
+
+        # unsigned, Azure 404s
+        get.side_effect = ResourceNotFoundError('DNSSEC is not enabled')
+        self.assertEqual({'signing': False}, provider._dnssec_state(zone))
+        get.assert_called_once_with('mock_rg', 'unit.tests')
+        get.side_effect = None
+
+        for provider_state, signing, in_progress in (
+            ('Succeeded', True, False),
+            ('Creating', False, True),
+            ('Updating', True, True),
+            ('Deleting', True, True),
+            ('Failed', None, False),
+            ('Canceled', None, False),
+        ):
+            get.return_value = self._config(provider_state)
+            with self.assertLogs(provider.log, level='DEBUG') as logs:
+                provider.log.debug('marker')
+                self.assertEqual(
+                    {
+                        'signing': signing,
+                        'in_progress': in_progress,
+                        'provider_state': provider_state,
+                    },
+                    provider._dnssec_state(zone),
+                )
+            warnings = [o for o in logs.output if o.startswith('WARNING')]
+            if signing is None:
+                # warned about every time, core retries every sync
+                self.assertEqual(1, len(warnings))
+                self.assertIn(
+                    f'DNSSEC configuration is {provider_state} at Azure, its '
+                    'signing state is unknown. Each sync plans the configured '
+                    'DNSSEC operation again',
+                    warnings[0],
+                )
+            else:
+                self.assertEqual([], warnings)
+            # observed state doesn't depend on intent
+            disabled = self._zone(enabled=False, provider=provider)
+            self.assertEqual(
+                provider._dnssec_state(zone), provider._dnssec_state(disabled)
+            )
+
+        # one we don't know is treated as in progress
+        for provider_state in ('Migrating', None):
+            get.return_value = self._config(provider_state)
+            with self.assertLogs(provider.log, level='WARNING') as logs:
+                self.assertEqual(
+                    {
+                        'signing': None,
+                        'in_progress': True,
+                        'provider_state': provider_state,
+                    },
+                    provider._dnssec_state(zone),
+                )
+            # only that, nothing is planned while it's held
+            self.assertEqual(1, len(logs.output))
+            self.assertIn(
+                f'unrecognized DNSSEC provisioning state {provider_state}',
+                logs.output[0],
+            )
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_plan(self):
+        provider = self._get_provider()
+        provider._azure_zones.add('unit.tests')
+        # no records
+        self.dns_client.record_sets.list_by_dns_zone.return_value = []
+        get = self.dnssec_client.dnssec_configs.get
+
+        enable = Zone('unit.tests.', [], dnssec={'enabled': True})
+        disable = Zone('unit.tests.', [], dnssec={'enabled': False})
+
+        # unsigned
+        get.side_effect = ResourceNotFoundError('DNSSEC is not enabled')
+        plan = provider.plan(enable)
+        self.assertEqual([], plan.changes)
+        self.assertEqual(['enable'], plan.meta['dnssec']['operations'])
+        self.assertFalse(plan.meta['dnssec']['state']['signing'])
+        self.assertIsNone(provider.plan(disable))
+        get.side_effect = None
+
+        # signed
+        get.return_value = self._signed_config()
+        self.assertIsNone(provider.plan(enable))
+        plan = provider.plan(disable)
+        self.assertEqual(['stop_signing'], plan.meta['dnssec']['operations'])
+        self.assertEqual(
+            'Succeeded', plan.meta['dnssec']['state']['provider_state']
+        )
+
+        # an earlier operation failed, the configured one is planned again
+        # and the plan shows what Azure reported
+        get.return_value = self._config('Failed')
+        plan = provider.plan(enable)
+        self.assertEqual(['enable'], plan.meta['dnssec']['operations'])
+        state = plan.meta['dnssec']['state']
+        self.assertIsNone(state['signing'])
+        self.assertEqual('Failed', state['provider_state'])
+        plan = provider.plan(disable)
+        self.assertEqual(['stop_signing'], plan.meta['dnssec']['operations'])
+
+        # in progress, nothing planned
+        for provider_state in ('Creating', 'Deleting'):
+            get.return_value = self._config(provider_state)
+            self.assertIsNone(provider.plan(enable))
+            self.assertIsNone(provider.plan(disable))
+
+        # not configured, no lookup
+        get.reset_mock()
+        self.assertIsNone(provider.plan(Zone('unit.tests.', [])))
+        get.assert_not_called()
+
+    def test_flags(self):
+        self.assertTrue(AzureProvider.SUPPORTS_DNSSEC)
+        # core's default, which released octoDNS core doesn't define yet
+        self.assertFalse(
+            getattr(AzureProvider, 'SUPPORTS_DNSSEC_MULTI_SIGNER', False)
+        )
+        # Azure private zones can't be signed
+        self.assertFalse(
+            getattr(AzurePrivateProvider, 'SUPPORTS_DNSSEC', False)
+        )
+
+    def test_dnssec_client(self):
+        provider = self._get_provider()
+        self.assertEqual(900, provider.dnssec_timeout)
+        self.assertEqual(2, self.mock_client.call_count)
+        record_kwargs = self.mock_client.call_args_list[0].kwargs
+        dnssec_kwargs = self.mock_client.call_args_list[1].kwargs
+        # the record client stays on the SDK's default API version
+        self.assertNotIn('api_version', record_kwargs)
+        self.assertEqual('2023-07-01-preview', dnssec_kwargs.pop('api_version'))
+        # otherwise configured the same way
+        self.assertEqual(record_kwargs, dnssec_kwargs)
+
+        provider = self._get_provider(dnssec_timeout=42)
+        self.assertEqual(42, provider.dnssec_timeout)
+        # from YAML or env/ it may be a string
+        provider = self._get_provider(dnssec_timeout='60')
+        self.assertEqual(60, provider.dnssec_timeout)
+        for bad in ('soon', None):
+            with self.assertRaises(AzureException) as ctx:
+                self._get_provider(dnssec_timeout=bad)
+            self.assertIn('dnssec_timeout must be a number', str(ctx.exception))
+
+    def test_dnssec_keys_hook(self):
+        provider = self._get_provider()
+        get = self.dnssec_client.dnssec_configs.get
+
+        zone = self._zone(exists=False, provider=provider)
+        self.assertEqual([], provider._dnssec_keys(zone))
+        get.assert_not_called()
+
+        zone = self._zone(provider=provider)
+        get.side_effect = ResourceNotFoundError('DNSSEC is not enabled')
+        self.assertEqual([], provider._dnssec_keys(zone))
+        get.side_effect = None
+
+        get.return_value = self._signed_config()
+        self.assertEqual(
+            [
+                {
+                    'dnskey': {
+                        'flags': 256,
+                        'protocol': 3,
+                        'algorithm': 13,
+                        'public_key': self.ZSK,
+                    }
+                },
+                {
+                    'dnskey': {
+                        'flags': 257,
+                        'protocol': 3,
+                        'algorithm': 13,
+                        'public_key': self.KSK,
+                    },
+                    'ds': [
+                        {
+                            'key_tag': 61465,
+                            'algorithm': 13,
+                            'digest_type': 2,
+                            'digest': self.KSK_DS_DIGEST,
+                        }
+                    ],
+                },
+            ],
+            provider._dnssec_keys(zone),
+        )
+
+        # DS info without a digest is left out, and so is ds when nothing's
+        # left
+        get.return_value = self._config(
+            signing_keys=[
+                {
+                    'delegationSignerInfo': [{'digestAlgorithmType': 2}],
+                    'flags': 257,
+                    'keyTag': 61465,
+                    'publicKey': self.KSK,
+                    'securityAlgorithmType': 13,
+                    'protocol': 3,
+                }
+            ]
+        )
+        self.assertEqual(
+            [
+                {
+                    'dnskey': {
+                        'flags': 257,
+                        'protocol': 3,
+                        'algorithm': 13,
+                        'public_key': self.KSK,
+                    }
+                }
+            ],
+            provider._dnssec_keys(zone),
+        )
+
+        # signing in progress, Azure has no keys yet
+        get.return_value = self._config('Creating', [])
+        self.assertEqual([], provider._dnssec_keys(zone))
+        get.return_value = self._config('Creating')
+        self.assertEqual([], provider._dnssec_keys(zone))
+
+        # no keys unless the zone is signing, whatever Azure lists
+        signed = self._signed_config()
+        for provider_state in (
+            'Creating',
+            'Failed',
+            'Canceled',
+            'Migrating',
+            None,
+        ):
+            get.return_value = self._config(
+                provider_state,
+                signed.serialize(keep_readonly=True)['properties'][
+                    'signingKeys'
+                ],
+            )
+            self.assertEqual([], provider._dnssec_keys(zone))
+        # still signing while it's being deleted or updated
+        for provider_state in ('Deleting', 'Updating'):
+            get.return_value = self._config(
+                provider_state,
+                signed.serialize(keep_readonly=True)['properties'][
+                    'signingKeys'
+                ],
+            )
+            self.assertEqual(2, len(provider._dnssec_keys(zone)))
+
+        # a key without its public key yet is left out
+        get.return_value = self._config(
+            'Succeeded',
+            [
+                {'flags': 256, 'protocol': 3, 'securityAlgorithmType': 13},
+                {
+                    'flags': 257,
+                    'protocol': 3,
+                    'publicKey': '',
+                    'securityAlgorithmType': 13,
+                },
+            ],
+        )
+        self.assertEqual([], provider._dnssec_keys(zone))
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_dnssec_keys(self):
+        provider = self._get_provider()
+        zone = self._zone(provider=provider)
+        self.dnssec_client.dnssec_configs.get.return_value = (
+            self._signed_config()
+        )
+
+        ksk, zsk = provider.dnssec_keys(zone)
+        # core's key tags and DS match what Azure reports, core checked
+        # Azure's DS against the DNSKEY
+        self.assertEqual(61465, ksk['key_tag'])
+        self.assertEqual(13, ksk['algorithm'])
+        self.assertEqual('ksk', ksk['role'])
+        self.assertIsNone(ksk['state'])
+        self.assertEqual(
+            [f'61465 13 2 {self.KSK_DS_DIGEST}'],
+            [ds.to_rdata_text().upper() for ds in ksk['ds']],
+        )
+        self.assertEqual(59408, zsk['key_tag'])
+        self.assertEqual(13, zsk['algorithm'])
+        self.assertEqual('zsk', zsk['role'])
+        self.assertEqual([], zsk['ds'])
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_dnssec_keys_ds_mismatch(self):
+        provider = self._get_provider()
+        zone = self._zone(provider=provider)
+        config = self._signed_config()
+        # Azure's DS for the KSK doesn't match its DNSKEY
+        config.signing_keys[1].delegation_signer_info[0].digest_value = '0' * 64
+        self.dnssec_client.dnssec_configs.get.return_value = config
+        with self.assertRaises(ProviderException) as ctx:
+            provider.dnssec_keys(zone)
+        self.assertIn("doesn't match its dnskey", str(ctx.exception))
+
+    def test_apply_enable(self):
+        provider = self._get_provider(dnssec_timeout=42)
+        provider._dnssec_log_ds = Mock()
+        zone = self._zone(provider=provider)
+        begin = self.dnssec_client.dnssec_configs.begin_create_or_update
+        poller = self._poller()
+        begin.return_value = poller
+
+        with self.assertLogs(provider.log, level='INFO') as logs:
+            self.assertEqual(0, provider.apply(self._plan(zone, ['enable'])))
+        begin.assert_called_once_with('mock_rg', 'unit.tests')
+        poller.wait.assert_called_once_with(42)
+        poller.result.assert_called_once_with()
+        self.dnssec_client.dnssec_configs.begin_delete.assert_not_called()
+        self.assertIn(
+            'enabling DNSSEC for unit.tests., waiting up to 42s',
+            '\n'.join(logs.output),
+        )
+        provider._dnssec_log_ds.assert_called_once_with(zone)
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_apply_enable_logs_ds(self):
+        provider = self._get_provider()
+        zone = self._zone(provider=provider)
+        begin = self.dnssec_client.dnssec_configs.begin_create_or_update
+        begin.return_value = self._poller()
+        get = self.dnssec_client.dnssec_configs.get
+        get.return_value = self._signed_config()
+
+        with self.assertLogs(provider.log, level='INFO') as logs:
+            provider.apply(self._plan(zone, ['enable']))
+        output = '\n'.join(logs.output).upper()
+        self.assertIn(f'61465 13 2 {self.KSK_DS_DIGEST}', output)
+        # only the KSK has a DS
+        self.assertNotIn('59408 13 2', output)
+
+        # retrieving the keys fails, the apply doesn't
+        get.side_effect = HttpResponseError('boom')
+        with self.assertLogs(provider.log, level='WARNING') as logs:
+            provider.apply(self._plan(zone, ['enable']))
+        self.assertIn('DS records not logged', logs.output[0])
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_apply_enable_timeout_ds_not_ready(self):
+        provider = self._get_provider(dnssec_timeout=5)
+        zone = self._zone(provider=provider)
+        dnssec_configs = self.dnssec_client.dnssec_configs
+        dnssec_configs.begin_create_or_update.return_value = self._poller(
+            done=False, status='InProgress'
+        )
+        # Azure is still creating the keys
+        dnssec_configs.get.return_value = self._config('Creating', [])
+
+        with self.assertLogs(provider.log, level='INFO') as logs:
+            provider.apply(self._plan(zone, ['enable']))
+        output = '\n'.join(logs.output)
+        self.assertIn('still waiting for Azure to enable DNSSEC', output)
+        self.assertIn('not ready to publish at the parent', output)
+        self.assertIn('octodns-dnssec', output)
+        self.assertNotIn(' 13 2 ', output)
+
+    def test_apply_enable_new_zone(self):
+        provider = self._get_provider()
+        zone = self._zone(exists=False, provider=provider)
+        self.dns_client.zones.create_or_update.return_value = Mock(
+            name_servers=['ns1.azure.']
+        )
+        begin = self.dnssec_client.dnssec_configs.begin_create_or_update
+        begin.return_value = self._poller()
+        self.dnssec_client.dnssec_configs.get.return_value = (
+            self._signed_config()
+        )
+
+        order = Mock()
+        order.attach_mock(self.dns_client.zones.create_or_update, 'create')
+        order.attach_mock(begin, 'sign')
+        provider.apply(self._plan(zone, ['enable']))
+        # zone created before it's signed
+        self.assertEqual(
+            ['create', 'sign'], [c[0] for c in order.mock_calls[:2]]
+        )
+
+    def test_apply_stop_signing(self):
+        provider = self._get_provider()
+        zone = self._zone(enabled=False, provider=provider)
+        begin = self.dnssec_client.dnssec_configs.begin_delete
+        begin.return_value = self._poller()
+
+        with self.assertLogs(provider.log, level='INFO') as logs:
+            provider.apply(self._plan(zone, ['stop_signing']))
+        begin.assert_called_once_with('mock_rg', 'unit.tests')
+        dnssec_configs = self.dnssec_client.dnssec_configs
+        dnssec_configs.begin_create_or_update.assert_not_called()
+        self.assertIn('unit.tests. is no longer signed', logs.output[-1])
+
+    def test_apply_operations_in_order(self):
+        provider = self._get_provider()
+        zone = self._zone(provider=provider)
+        dnssec_configs = self.dnssec_client.dnssec_configs
+        dnssec_configs.begin_create_or_update.return_value = self._poller()
+        dnssec_configs.begin_delete.return_value = self._poller()
+        dnssec_configs.get.return_value = self._signed_config()
+
+        provider.apply(self._plan(zone, ['stop_signing', 'enable']))
+        self.assertEqual(
+            ['begin_delete', 'begin_create_or_update'],
+            [
+                c[0]
+                for c in dnssec_configs.mock_calls
+                if c[0] in ('begin_delete', 'begin_create_or_update')
+            ],
+        )
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_plan_and_apply_core_operations(self):
+        provider = self._get_provider()
+        provider._azure_zones.add('unit.tests')
+        self.dns_client.record_sets.list_by_dns_zone.return_value = []
+        dnssec_configs = self.dnssec_client.dnssec_configs
+        dnssec_configs.begin_create_or_update.return_value = self._poller()
+        dnssec_configs.begin_delete.return_value = self._poller()
+
+        for enabled, state, begin in (
+            (True, None, dnssec_configs.begin_create_or_update),
+            (False, self._signed_config(), dnssec_configs.begin_delete),
+        ):
+            if state is None:
+                dnssec_configs.get.side_effect = ResourceNotFoundError(
+                    'DNSSEC is not enabled'
+                )
+            else:
+                dnssec_configs.get.side_effect = None
+                dnssec_configs.get.return_value = state
+            desired = Zone('unit.tests.', [], dnssec={'enabled': enabled})
+            plan = provider.plan(desired)
+            # core plans DnssecOperation members, not plain strings
+            (operation,) = plan.meta['dnssec']['operations']
+            self.assertIsNot(str, type(operation))
+
+            # the ownership and meta processors keep only core's DNSSEC meta
+            # when they rebuild a plan
+            narrowed = Plan(
+                plan.existing,
+                plan.desired,
+                plan.changes,
+                plan.exists,
+                meta=plan.dnssec_meta,
+            )
+            dnssec_configs.get.side_effect = None
+            dnssec_configs.get.return_value = self._signed_config()
+            provider.apply(narrowed)
+            begin.assert_called_once_with('mock_rg', 'unit.tests')
+
+    def test_apply_unsupported_operation(self):
+        provider = self._get_provider()
+        zone = self._zone(provider=provider)
+        with self.assertRaises(AzureException) as ctx:
+            provider.apply(self._plan(zone, ['withdraw_ds']))
+        self.assertEqual(
+            'unit.tests.: unsupported DNSSEC operation withdraw_ds',
+            str(ctx.exception),
+        )
+
+    def test_apply_timeout(self):
+        provider = self._get_provider(dnssec_timeout=5)
+        zone = self._zone(provider=provider)
+        poller = self._poller(done=False, status='InProgress')
+        dnssec_configs = self.dnssec_client.dnssec_configs
+        dnssec_configs.begin_create_or_update.return_value = poller
+        dnssec_configs.begin_delete.return_value = poller
+        # Azure is still creating the keys
+        dnssec_configs.get.return_value = self._config('Creating')
+
+        # warns and carries on
+        with self.assertLogs(provider.log, level='WARNING') as logs:
+            provider.apply(self._plan(zone, ['enable']))
+        self.assertIn(
+            'still waiting for Azure to enable DNSSEC after 5s, status '
+            'InProgress',
+            logs.output[0],
+        )
+        poller.result.assert_not_called()
+
+        with self.assertLogs(provider.log, level='WARNING') as logs:
+            provider.apply(self._plan(zone, ['stop_signing']))
+        self.assertIn('to disable DNSSEC after 5s', logs.output[0])
+        self.assertNotIn('no longer signed', '\n'.join(logs.output))
+
+    def test_apply_failed(self):
+        provider = self._get_provider()
+        zone = self._zone(provider=provider)
+        poller = self._poller()
+        poller.result.side_effect = HttpResponseError('signing failed')
+        dnssec_configs = self.dnssec_client.dnssec_configs
+        dnssec_configs.begin_create_or_update.return_value = poller
+        with self.assertRaises(HttpResponseError):
+            provider.apply(self._plan(zone, ['enable']))
+
+    def test_apply_no_dnssec(self):
+        provider = self._get_provider()
+        zone = self._zone(provider=provider)
+        record = Record.new(
+            zone, 'a', {'type': 'A', 'ttl': 60, 'value': '1.2.3.4'}
+        )
+        dnssec_configs = self.dnssec_client.dnssec_configs
+
+        # no DNSSEC meta
+        provider.apply(Plan(zone, zone, [Create(record)], True))
+        self.assertEqual(
+            1, self.dns_client.record_sets.create_or_update.call_count
+        )
+
+        # DNSSEC operations in the meta of a zone that doesn't configure
+        # dnssec.enabled are ignored, Plan.dnssec_meta is None for it
+        unconfigured = Zone('unit.tests.', [])
+        unconfigured.dnssec = {}
+        plan = Plan(
+            unconfigured,
+            unconfigured,
+            [],
+            True,
+            meta={
+                'dnssec': {
+                    'state': {'signing': False},
+                    'enabled': None,
+                    'operations': ['enable'],
+                }
+            },
+        )
+        provider.apply(plan)
+
+        # octoDNS before 1.11, Plan has no meta at all
+        plan = Mock(spec=['existing', 'desired', 'changes', 'exists'])
+        plan.desired = zone
+        plan.changes = [Create(record)]
+        provider._apply(plan)
+        self.assertEqual(
+            2, self.dns_client.record_sets.create_or_update.call_count
+        )
+
+        dnssec_configs.begin_create_or_update.assert_not_called()
+        dnssec_configs.begin_delete.assert_not_called()
+
+    def _ds_record_set(self, name, values, ttl=3600):
+        return preview_models.RecordSet.deserialize(
+            {
+                'name': name,
+                'type': 'Microsoft.Network/dnszones/DS',
+                'properties': {
+                    'TTL': ttl,
+                    'DSRecords': [
+                        {
+                            'keyTag': key_tag,
+                            'algorithm': algorithm,
+                            'digest': {
+                                'algorithmType': digest_type,
+                                'value': digest,
+                            },
+                        }
+                        for key_tag, algorithm, digest_type, digest in values
+                    ],
+                },
+            }
+        )
+
+    def _ds_record(self, zone, values=None):
+        values = values or [(61465, 13, 2, self.KSK_DS_DIGEST)]
+        return Record.new(
+            zone,
+            'sub',
+            {
+                'type': 'DS',
+                'ttl': 3600,
+                'values': [
+                    {
+                        'key_tag': key_tag,
+                        'algorithm': algorithm,
+                        'digest_type': digest_type,
+                        'digest': digest,
+                    }
+                    for key_tag, algorithm, digest_type, digest in values
+                ],
+            },
+        )
+
+    def test_ds_supports(self):
+        self.assertIn('DS', AzureProvider.SUPPORTS)
+        # Azure private zones don't have DS record sets
+        self.assertNotIn('DS', AzurePrivateProvider.SUPPORTS)
+
+    def test_ds_populate(self):
+        provider = self._get_provider()
+        a = RecordSet(
+            name='a', ttl=60, a_records=[ARecord(ipv4_address='1.2.3.4')]
+        )
+        # name and type are read-only in the SDK model
+        a.name = 'a'
+        a.type = 'Microsoft.Network/dnszones/A'
+        # in case the default API version ever lists a DS record set, it's
+        # ignored there and read from the preview client
+        stray = RecordSet(name='sub', ttl=60)
+        stray.name = 'sub'
+        stray.type = 'Microsoft.Network/dnszones/DS'
+        self.dns_client.record_sets.list_by_dns_zone.return_value = [a, stray]
+        list_by_type = self.dnssec_client.record_sets.list_by_type
+        list_by_type.return_value = [
+            self._ds_record_set(
+                'sub',
+                [(61465, 13, 2, self.KSK_DS_DIGEST), (61465, 13, 4, 'AB' * 48)],
+            )
+        ]
+
+        zone = Zone('unit.tests.', [])
+        self.assertTrue(provider.populate(zone))
+        list_by_type.assert_called_once_with('mock_rg', 'unit.tests', 'DS', 100)
+        records = {(r.name, r._type): r for r in zone.records}
+        self.assertEqual({('a', 'A'), ('sub', 'DS')}, set(records))
+        ds = records[('sub', 'DS')]
+        self.assertEqual(3600, ds.ttl)
+        self.assertEqual(
+            [
+                (61465, 13, 2, self.KSK_DS_DIGEST.lower()),
+                (61465, 13, 4, 'ab' * 48),
+            ],
+            [
+                (v.key_tag, v.algorithm, v.digest_type, v.digest)
+                for v in ds.values
+            ],
+        )
+
+        # the same record from config has no changes against it, even
+        # though Azure's digest is upper case
+        desired = Zone('unit.tests.', [])
+        desired.add_record(
+            self._ds_record(
+                desired,
+                [(61465, 13, 2, self.KSK_DS_DIGEST), (61465, 13, 4, 'AB' * 48)],
+            )
+        )
+        self.assertEqual([], ds.changes(desired.records.pop(), provider) or [])
+
+    def test_ds_populate_missing_zone(self):
+        provider = self._get_provider()
+        self.dns_client.record_sets.list_by_dns_zone.return_value = []
+        self.dnssec_client.record_sets.list_by_type.side_effect = (
+            ResourceNotFoundError('zone not found')
+        )
+        self.assertFalse(provider.populate(Zone('unit.tests.', [])))
+
+    def test_ds_apply(self):
+        provider = self._get_provider()
+        zone = self._zone(provider=provider)
+        record = self._ds_record(zone)
+        dnssec_record_sets = self.dnssec_client.record_sets
+
+        provider.apply(Plan(zone, zone, [Create(record)], True))
+        dnssec_record_sets.create_or_update.assert_called_once()
+        kwargs = dnssec_record_sets.create_or_update.call_args.kwargs
+        self.assertEqual('sub', kwargs['relative_record_set_name'])
+        self.assertEqual('DS', kwargs['record_type'])
+        params = kwargs['parameters']
+        self.assertEqual(3600, params['ttl'])
+        (value,) = params['ds_records']
+        self.assertIsInstance(value, preview_models.DsRecord)
+        self.assertEqual(61465, value.key_tag)
+        self.assertEqual(13, value.algorithm)
+        self.assertEqual(2, value.digest.algorithm_type)
+        self.assertEqual(self.KSK_DS_DIGEST.lower(), value.digest.value)
+
+        # update
+        dnssec_record_sets.reset_mock()
+        new = self._ds_record(zone, [(61465, 13, 4, 'cd' * 48)])
+        provider.apply(Plan(zone, zone, [Update(record, new)], True))
+        kwargs = dnssec_record_sets.create_or_update.call_args.kwargs
+        (value,) = kwargs['parameters']['ds_records']
+        self.assertEqual(4, value.digest.algorithm_type)
+
+        # delete
+        dnssec_record_sets.reset_mock()
+        provider.apply(Plan(zone, zone, [Delete(record)], True))
+        dnssec_record_sets.delete.assert_called_once_with(
+            'mock_rg', 'unit.tests', 'sub', 'DS'
+        )
+
+        # none of it went through the default API version
+        self.dns_client.record_sets.create_or_update.assert_not_called()
+        self.dns_client.record_sets.delete.assert_not_called()
+
+    def test_ds_apply_order(self):
+        provider = self._get_provider()
+        zone = self._zone(provider=provider)
+        ds = self._ds_record(zone)
+        ns = Record.new(
+            zone,
+            'sub',
+            {'type': 'NS', 'ttl': 3600, 'value': 'ns1.child.example.com.'},
+        )
+        order = Mock()
+        order.attach_mock(self.dns_client.record_sets, 'default')
+        order.attach_mock(self.dnssec_client.record_sets, 'preview')
+
+        def calls():
+            return [
+                c[0]
+                for c in order.mock_calls
+                if c[0].split('.')[-1] in ('create_or_update', 'delete')
+            ]
+
+        # a new delegation, the plan orders DS before NS but its NS goes
+        # first
+        provider.apply(Plan(zone, zone, [Create(ds), Create(ns)], True))
+        self.assertEqual(
+            ['default.create_or_update', 'preview.create_or_update'], calls()
+        )
+
+        # removing it, the DS goes first
+        order.reset_mock()
+        provider.apply(Plan(zone, zone, [Delete(ns), Delete(ds)], True))
+        self.assertEqual(['preview.delete', 'default.delete'], calls())
+
+    def test_ds_params_single_value(self):
+        zone = Zone('unit.tests.', [])
+        record = self._ds_record(zone)
+        # a single value comes as value, several as values
+        self.assertIn('value', record.data)
+        ar = _AzureRecord('mock_rg', record)
+        params = ar._params_for_DS(
+            {'values': [record.data['value']]},
+            'ds_records',
+            preview_models.DsRecord,
+        )
+        self.assertEqual(ar.params['ds_records'], params['ds_records'])

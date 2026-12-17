@@ -6,6 +6,7 @@ from collections import defaultdict
 from copy import deepcopy
 from functools import reduce
 from ipaddress import ip_address, ip_network
+from itertools import chain
 from logging import DEBUG, getLogger
 
 from azure.core.exceptions import ResourceNotFoundError
@@ -24,6 +25,7 @@ from azure.mgmt.dns.models import (
     TxtRecord,
     Zone,
 )
+from azure.mgmt.dns.v2023_07_01_preview.models import Digest, DsRecord
 from azure.mgmt.privatedns import PrivateDnsManagementClient
 from azure.mgmt.privatedns.models import PrivateZone
 from azure.mgmt.trafficmanager import TrafficManagerManagementClient
@@ -44,6 +46,11 @@ from octodns.record import GeoCodes, Record, Update
 
 # TODO: remove __VERSION__ with the next major version release
 __version__ = __VERSION__ = '1.2.0'
+
+# The only Azure DNS API version with DNSSEC operations. It's used for those
+# operations alone, through a separate client, so record handling stays on the
+# SDK's default API version.
+DNSSEC_API_VERSION = '2023-07-01-preview'
 
 
 class AzureException(ProviderException):
@@ -100,6 +107,8 @@ class _AzureRecord(object):
         'NS': NsRecord,
         'PTR': PtrRecord,
         'TXT': TxtRecord,
+        # Only in the 2023-07-01-preview API, see AzureProvider._record_sets
+        'DS': DsRecord,
     }
 
     def __init__(
@@ -251,6 +260,24 @@ class _AzureRecord(object):
         except KeyError:
             values = [data['value']]
         return {key_name: [azure_class(ptrdname=v) for v in values]}
+
+    def _params_for_DS(self, data, key_name, azure_class):
+        try:
+            values = data['values']
+        except KeyError:
+            values = [data['value']]
+        return {
+            key_name: [
+                azure_class(
+                    key_tag=v['key_tag'],
+                    algorithm=v['algorithm'],
+                    digest=Digest(
+                        algorithm_type=v['digest_type'], value=v['digest']
+                    ),
+                )
+                for v in values
+            ]
+        }
 
     def _params_for_TXT(self, data, key_name, azure_class):
         params = []
@@ -919,14 +946,21 @@ class AzureBaseProvider(BaseProvider):
         Helps avoid problems in updating
             - a CNAME record into an A record.
             - an A record into a CNAME record.
+
+        A DS record belongs with the NS record of the same delegation, so DS
+        deletes go before other deletes and DS creates and updates after the
+        rest, in case Azure won't have a DS without its NS.
         '''
 
-        for change in changes:
+        def is_ds(change):
+            return change.record._type == 'DS'
+
+        for change in sorted(changes, key=lambda c: not is_ds(c)):
             class_name = change.__class__.__name__
             if class_name == 'Delete':
                 self._apply_Delete(change)
 
-        for change in changes:
+        for change in sorted(changes, key=is_ds):
             class_name = change.__class__.__name__
             if class_name == 'Delete':
                 continue
@@ -959,6 +993,10 @@ class AzureProvider(AzureBaseProvider):
         # https://learn.microsoft.com/en-us/rest/api/dns/record-sets/list-by-dns-zone
         # Top default 100
         top: 100
+        # How long, in seconds, apply waits for Azure to finish signing or
+        # unsigning a zone with DNSSEC configured.
+        # dnssec_timeout default 900
+        dnssec_timeout: 900
 
         Example config file with variables:
             "
@@ -994,9 +1032,22 @@ class AzureProvider(AzureBaseProvider):
     SUPPORTS_ROOT_NS = True
     SUPPORTS_DYNAMIC = True
     SUPPORTS_DYNAMIC_SUBNETS = True
+    SUPPORTS_DNSSEC = True
+    # DS record sets only exist in the 2023-07-01-preview API, they're read
+    # and written through _dnssec_client, see _record_sets
+    SUPPORTS = AzureBaseProvider.SUPPORTS | {'DS'}
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, dnssec_timeout=900, **kwargs):
         super().__init__(*args, **kwargs)
+        self.log.debug('__init__: dnssec_timeout=%s', dnssec_timeout)
+        try:
+            self.dnssec_timeout = int(dnssec_timeout)
+        except (TypeError, ValueError):
+            raise AzureException(
+                f'dnssec_timeout must be a number of seconds, got '
+                f'{dnssec_timeout!r}'
+            )
+        self.__dnssec_client = None
         self.__tm_client = None
         # zone_name (no trailing dot) -> {(record_name, type): target_id} for
         # alias recordsets we found during populate that point at something
@@ -1018,6 +1069,24 @@ class AzureProvider(AzureBaseProvider):
         return self._dns_client
 
     @property
+    def _dnssec_client(self):
+        # A second client pinned to the one API version that has DNSSEC
+        # operations and DS record sets. The multi-API client stores the API
+        # version on its shared config each time an operation group is
+        # accessed, so mixing versions on dns_client isn't safe.
+        if self.__dnssec_client is None:
+            self.__dnssec_client = DnsManagementClient(
+                credential=self._client_credential,
+                credential_scopes=[self._base_url + "/.default"],
+                subscription_id=self._client_subscription_id,
+                retry_policy=self._dns_client_retry_policy,
+                base_url=self._base_url,
+                http_logging_level=DEBUG,
+                api_version=DNSSEC_API_VERSION,
+            )
+        return self.__dnssec_client
+
+    @property
     def _tm_client(self):
         if self.__tm_client is None:
             self.__tm_client = TrafficManagerManagementClient(
@@ -1035,9 +1104,28 @@ class AzureProvider(AzureBaseProvider):
         create_zone = self.dns_client.zones.create_or_update
         return create_zone(self._resource_group, name, Zone(location='global'))
 
+    def _record_sets(self, record_type):
+        '''The record_sets operations for a record type. DS record sets only
+        exist in the 2023-07-01-preview API, every other type stays on the
+        default API version.'''
+        if record_type == 'DS':
+            return self._dnssec_client.record_sets
+        return self.dns_client.record_sets
+
     def _zone_records(self, resource_group, name, top):
-        return self.dns_client.record_sets.list_by_dns_zone(
+        # The default API version doesn't know DS record sets, so they're
+        # listed separately through the preview client. Both lists are lazy
+        # pagers, a missing zone raises ResourceNotFoundError when they're
+        # iterated, which populate catches.
+        records = self.dns_client.record_sets.list_by_dns_zone(
             resource_group, name, top
+        )
+        ds_records = self._record_sets('DS').list_by_type(
+            resource_group, name, 'DS', top
+        )
+        return chain(
+            (r for r in records if _parse_azure_type(r.type) != 'DS'),
+            ds_records,
         )
 
     def _populate_traffic_managers(self):
@@ -1870,7 +1958,7 @@ class AzureProvider(AzureBaseProvider):
             self._resource_group, record, traffic_manager=root_profile
         )
 
-        create = self.dns_client.record_sets.create_or_update
+        create = self._record_sets(ar.record_type).create_or_update
         create(
             resource_group_name=ar.resource_group,
             zone_name=ar.zone_name,
@@ -1984,7 +2072,7 @@ class AzureProvider(AzureBaseProvider):
                 self._resource_group, new, traffic_manager=profile
             )
 
-            update = self.dns_client.record_sets.create_or_update
+            update = self._record_sets(ar.record_type).create_or_update
             update(
                 resource_group_name=ar.resource_group,
                 zone_name=ar.zone_name,
@@ -2017,8 +2105,218 @@ class AzureProvider(AzureBaseProvider):
     def _delete_record(
         self, resource_group, zone_name, relative_record_set_name, record_type
     ):
-        delete = self.dns_client.record_sets.delete
+        delete = self._record_sets(record_type).delete
         delete(resource_group, zone_name, relative_record_set_name, record_type)
+
+    def _data_for_DS(self, azrecord):
+        return {
+            'values': [
+                {
+                    'key_tag': r.key_tag,
+                    'algorithm': r.algorithm,
+                    'digest_type': r.digest.algorithm_type,
+                    'digest': r.digest.value,
+                }
+                for r in azrecord.ds_records
+            ]
+        }
+
+    def _dnssec_config(self, zone_name):
+        '''Returns the zone's DNSSEC configuration, or None when the zone
+        isn't signed. Azure answers a GET for an unsigned zone with a 404.'''
+        try:
+            return self._dnssec_client.dnssec_configs.get(
+                self._resource_group, zone_name
+            )
+        except ResourceNotFoundError:
+            return None
+
+    # Azure provisioning states of a zone's DNSSEC config, mapped to
+    # (signing, in_progress). Failed and Canceled leave the zone's signing
+    # state unknown; core plans the configured operation again.
+    _DNSSEC_PROVISIONING_STATES = {
+        'Succeeded': (True, False),
+        'Creating': (False, True),
+        'Updating': (True, True),
+        'Deleting': (True, True),
+        'Failed': (None, False),
+        'Canceled': (None, False),
+    }
+
+    # Values of core's DnssecOperation, spelled out so this module doesn't
+    # need a core release that defines it. Its members are str subclasses
+    # that compare and hash as these strings, so they work as keys here.
+    # withdraw_ds
+    # isn't something Azure can do, SUPPORTS_DNSSEC_DS_WITHDRAWAL is False.
+    _DNSSEC_OPERATIONS = {
+        'enable': '_dnssec_enable',
+        'stop_signing': '_dnssec_stop_signing',
+    }
+
+    def _dnssec_state(self, zone):
+        zone_name = zone.name[:-1]
+        if self._check_zone(zone_name) is None:
+            # signing a zone that doesn't exist yet happens after _apply
+            # creates it
+            return {'signing': False}
+        config = self._dnssec_config(zone_name)
+        if config is None:
+            return {'signing': False}
+        provider_state = config.provisioning_state
+        try:
+            signing, in_progress = self._DNSSEC_PROVISIONING_STATES[
+                provider_state
+            ]
+        except KeyError:
+            # The API doesn't enumerate its provisioning states. Treat one we
+            # don't know as still running so nothing is planned on top of it.
+            self.log.warning(
+                '_dnssec_state: %s has unrecognized DNSSEC provisioning '
+                'state %s, treating it as in progress',
+                zone.decoded_name,
+                provider_state,
+            )
+            signing, in_progress = None, True
+        if signing is None and not in_progress:
+            # Core plans the configured operation again on every sync while
+            # this lasts, say so each time so a repeating failure is visible
+            self.log.warning(
+                '_dnssec_state: %s DNSSEC configuration is %s at Azure, its '
+                'signing state is unknown. Each sync plans the configured '
+                'DNSSEC operation again; if this keeps appearing, check the '
+                'zone\'s DNSSEC configuration in Azure',
+                zone.decoded_name,
+                provider_state,
+            )
+        return {
+            'signing': signing,
+            'in_progress': in_progress,
+            'provider_state': provider_state,
+        }
+
+    def _dnssec_keys(self, zone):
+        zone_name = zone.name[:-1]
+        if self._check_zone(zone_name) is None:
+            return []
+        config = self._dnssec_config(zone_name)
+        if config is None:
+            return []
+        signing, _ = self._DNSSEC_PROVISIONING_STATES.get(
+            config.provisioning_state, (None, True)
+        )
+        if signing is not True:
+            # Not signing, or not known to be. While Creating, Azure returns
+            # an empty signingKeys list anyway. After a failed or canceled
+            # operation, any keys Azure lists may not be in the served DNSKEY
+            # RRset, and with no per-key status there's no way to say so, so
+            # none are reported until the zone is known to be signing.
+            return []
+        # The API has no per-key status, signingKeys is just the zone's keys,
+        # so state is left out. They're taken to all be in the DNSKEY RRset.
+        keys = []
+        for key in config.signing_keys or []:
+            if not key.public_key:
+                # still being generated
+                continue
+            # role follows from the flags, 257 for the KSK and 256 for the
+            # ZSK, which is what core infers when it's left out
+            entry = {
+                'dnskey': {
+                    'flags': key.flags,
+                    'protocol': key.protocol,
+                    'algorithm': key.security_algorithm_type,
+                    'public_key': key.public_key,
+                }
+            }
+            # Azure's own DS for the key, which core checks against the
+            # DNSKEY. Only the KSK has any.
+            ds = [
+                {
+                    'key_tag': key.key_tag,
+                    'algorithm': key.security_algorithm_type,
+                    'digest_type': info.digest_algorithm_type,
+                    'digest': info.digest_value,
+                }
+                for info in key.delegation_signer_info or []
+                if info.digest_value
+            ]
+            if ds:
+                entry['ds'] = ds
+            keys.append(entry)
+        return keys
+
+    def _dnssec_wait(self, poller, zone, action):
+        '''Waits up to dnssec_timeout for the operation. Returns True when it
+        finished, raising if it failed, and False when it's still running.'''
+        poller.wait(self.dnssec_timeout)
+        if not poller.done():
+            self.log.warning(
+                '_dnssec_wait: %s still waiting for Azure to %s DNSSEC after '
+                '%ss, status %s. It continues at Azure and the next plan '
+                'reports it as in progress until it finishes. Increase '
+                'dnssec_timeout to wait longer',
+                zone.decoded_name,
+                action,
+                self.dnssec_timeout,
+                poller.status(),
+            )
+            return False
+        # raises if the operation failed
+        poller.result()
+        return True
+
+    def _dnssec_enable(self, zone):
+        zone_name = zone.name[:-1]
+        self.log.info(
+            '_dnssec_enable: enabling DNSSEC for %s, waiting up to %ss',
+            zone.decoded_name,
+            self.dnssec_timeout,
+        )
+        poller = self._dnssec_client.dnssec_configs.begin_create_or_update(
+            self._resource_group, zone_name
+        )
+        self._dnssec_wait(poller, zone, 'enable')
+        # core's, best effort. If the enable is still running Azure has no
+        # keys yet and it says the DS records can be retrieved later.
+        self._dnssec_log_ds(zone)
+
+    def _dnssec_stop_signing(self, zone):
+        zone_name = zone.name[:-1]
+        self.log.info(
+            '_dnssec_stop_signing: disabling DNSSEC for %s, waiting up to '
+            '%ss',
+            zone.decoded_name,
+            self.dnssec_timeout,
+        )
+        poller = self._dnssec_client.dnssec_configs.begin_delete(
+            self._resource_group, zone_name
+        )
+        if self._dnssec_wait(poller, zone, 'disable'):
+            self.log.info(
+                '_dnssec_stop_signing: %s is no longer signed',
+                zone.decoded_name,
+            )
+
+    def _apply(self, plan):
+        # Creates the zone when needed and applies the record changes first,
+        # so a zone that doesn't exist yet can be signed and a DNSSEC timeout
+        # doesn't hold up the records. Plan.dnssec_meta holds core's planned
+        # DNSSEC operations only when the desired zone configures
+        # dnssec.enabled, otherwise it's None. Released octoDNS without
+        # DNSSEC support has no Plan.dnssec_meta and never plans DNSSEC.
+        super()._apply(plan)
+        dnssec_meta = getattr(plan, 'dnssec_meta', None)
+        if dnssec_meta is None:
+            return
+        for operation in dnssec_meta['dnssec']['operations']:
+            try:
+                fn = getattr(self, self._DNSSEC_OPERATIONS[operation])
+            except KeyError:
+                raise AzureException(
+                    f'{plan.desired.decoded_name}: unsupported DNSSEC '
+                    f'operation {operation}'
+                )
+            fn(plan.desired)
 
 
 class AzurePrivateProvider(AzureBaseProvider):
