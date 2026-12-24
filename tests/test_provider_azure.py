@@ -719,19 +719,6 @@ class Test_AzureRecord(TestCase):
             octo = _AzureRecord('TestAzure', octo_records[i])
             assert azure_records[i]._equals(octo)
 
-    def test_txt_empty_values(self):
-        for values in ([''], ['', 'foo']):
-            record = Record.new(
-                zone_public,
-                'txt-empty',
-                {'ttl': 60, 'type': 'TXT', 'values': values},
-            )
-            azure_record = _AzureRecord('TestAzure', record)
-            self.assertEqual(
-                [[v] for v in values],
-                [r.value for r in azure_record.params['txt_records']],
-            )
-
 
 class Test_DynamicAzureRecord(TestCase):
     def test_azure_record(self):
@@ -1419,14 +1406,60 @@ class TestAzureDnsProvider(TestCase):
         self.assertEqual(len(zone_public.records), 17)
         self.assertTrue(exists)
 
-    def test_populate_txt_empty_values(self):
+    def _empty_txt_zone(self):
+        zone = Zone('unit.tests.', [])
+        for name, values in (
+            ('only', ['']),
+            ('mixed', ['', 'foo', '""quoted""']),
+            ('normal', ['foo']),
+        ):
+            zone.add_record(
+                Record.new(
+                    zone, name, {'ttl': 60, 'type': 'TXT', 'values': values}
+                )
+            )
+        return zone
+
+    def test_process_desired_zone_empty_txt_values(self):
         provider = self._get_provider()
-        record_set = RecordSet(
-            txt_records=[TxtRecord(value=['']), TxtRecord(value=['foo'])]
-        )
+        original = self._empty_txt_zone()
+
+        with self.assertLogs(provider.log, level='WARNING') as logs:
+            got = provider._process_desired_zone(original.copy())
         self.assertEqual(
-            {'values': ['', 'foo']}, provider._data_for_TXT(record_set)
+            {'mixed': ['"quoted"', 'foo'], 'normal': ['foo']},
+            {r.name: r.values for r in got.records},
         )
+        output = '\n'.join(logs.output)
+        self.assertIn(
+            'empty TXT values not supported for only.unit.tests.; '
+            'omitting record',
+            output,
+        )
+        self.assertIn(
+            'empty TXT values not supported for mixed.unit.tests.; '
+            'omitting them',
+            output,
+        )
+        # the source's records weren't modified
+        self.assertEqual(
+            ['', '"quoted"', 'foo'],
+            next(r for r in original.records if r.name == 'mixed').values,
+        )
+
+        provider.strict_supports = True
+        with self.assertRaises(SupportsException) as ctx:
+            provider._process_desired_zone(original.copy())
+        self.assertIn('empty TXT values not supported for', str(ctx.exception))
+
+    def test_populate_txt_no_values(self):
+        # the portal creates record sets without any values
+        provider = self._get_provider()
+        record_set = RecordSet(txt_records=[])
+        record_set.name, record_set.ttl, record_set.type = 'txt', 60, 'TXT'
+        zone = Zone('unit.tests.', [])
+        record = provider._populate_record(zone, record_set, lenient=True)
+        self.assertEqual([], record.values)
 
     def test_azure_zones(self):
         provider = self._get_provider()
@@ -4611,6 +4644,16 @@ class TestPrivateAzureDnsProvider(TestCase):
 
         # return everything
         return provider, zone, record
+
+    def test_process_desired_zone_empty_txt_values(self):
+        zone = Zone('unit.tests.', [])
+        zone.add_record(
+            Record.new(
+                zone, 'mixed', {'ttl': 60, 'type': 'TXT', 'values': ['', 'foo']}
+            )
+        )
+        got = self._get_provider()._process_desired_zone(zone)
+        self.assertEqual([['foo']], [r.values for r in got.records])
 
     def test_populate_records(self):
         provider = self._get_provider()

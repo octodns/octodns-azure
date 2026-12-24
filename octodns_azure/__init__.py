@@ -51,10 +51,12 @@ class AzureException(ProviderException):
 
 
 def escape_semicolon(s):
+    assert s
     return s.replace(';', '\\;')
 
 
 def unescape_semicolon(s):
+    assert s
     return s.replace('\\;', ';')
 
 
@@ -252,8 +254,10 @@ class _AzureRecord(object):
 
     def _params_for_TXT(self, data, key_name, azure_class):
         params = []
-        # Not using data as some versions of octoDNS leave empty values out of it
-        values = azure_chunked_values(self._record.values)
+        try:  # API for TxtRecord has list of str, even for singleton
+            values = [v for v in azure_chunked_values(data['values'])]
+        except KeyError:
+            values = [azure_chunked_value(data['value'])]
 
         for v in values:
             if isinstance(v, list):
@@ -872,6 +876,23 @@ class AzureBaseProvider(BaseProvider):
                 for ar in azrecord.txt_records
             ]
         }
+
+    def _process_desired_zone(self, desired):
+        for record in desired.records:
+            if record._type == 'TXT' and '' in record.values:
+                # The API rejects the whole record set if any value is empty
+                msg = f'empty TXT values not supported for {record.fqdn}'
+                values = [v for v in record.values if v]
+                if values:
+                    self.supports_warn_or_except(msg, 'omitting them')
+                    record = record.copy()
+                    record.values = values
+                    desired.add_record(record, replace=True)
+                else:
+                    self.supports_warn_or_except(msg, 'omitting record')
+                    desired.remove_record(record)
+
+        return super()._process_desired_zone(desired)
 
     def _apply_Delete(self, change):
         '''A record from change must be deleted.
