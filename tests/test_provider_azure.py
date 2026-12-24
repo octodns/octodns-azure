@@ -1452,6 +1452,53 @@ class TestAzureDnsProvider(TestCase):
             provider._process_desired_zone(original.copy())
         self.assertIn('empty TXT values not supported for', str(ctx.exception))
 
+    def test_plan_empty_txt_values_unmanaged(self):
+        provider = self._get_provider()
+        # would raise if the empty values were checked
+        provider.strict_supports = True
+
+        def populate(zone, target=False, lenient=False):
+            zone.add_record(
+                Record.new(
+                    zone, 'txt', {'ttl': 60, 'type': 'TXT', 'value': 'live'}
+                )
+            )
+            return True
+
+        for octodns in (
+            {'ignored': True},
+            {'excluded': [provider.id]},
+            {'included': ['other']},
+        ):
+            desired = Zone('unit.tests.', [])
+            desired.add_record(
+                Record.new(
+                    desired,
+                    'txt',
+                    {'ttl': 60, 'type': 'TXT', 'value': '', 'octodns': octodns},
+                )
+            )
+            with patch.object(provider, 'populate', side_effect=populate):
+                # the live record is left alone
+                self.assertIsNone(provider.plan(desired))
+
+        # included records are still checked
+        desired = Zone('unit.tests.', [])
+        desired.add_record(
+            Record.new(
+                desired,
+                'txt',
+                {
+                    'ttl': 60,
+                    'type': 'TXT',
+                    'value': '',
+                    'octodns': {'included': [provider.id]},
+                },
+            )
+        )
+        with self.assertRaises(SupportsException):
+            provider._process_desired_zone(desired)
+
     def test_populate_txt_no_values(self):
         # the portal creates record sets without any values
         provider = self._get_provider()
