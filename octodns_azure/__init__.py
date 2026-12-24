@@ -51,12 +51,10 @@ class AzureException(ProviderException):
 
 
 def escape_semicolon(s):
-    assert s
     return s.replace(';', '\\;')
 
 
 def unescape_semicolon(s):
-    assert s
     return s.replace('\\;', ';')
 
 
@@ -254,10 +252,8 @@ class _AzureRecord(object):
 
     def _params_for_TXT(self, data, key_name, azure_class):
         params = []
-        try:  # API for TxtRecord has list of str, even for singleton
-            values = [v for v in azure_chunked_values(data['values'])]
-        except KeyError:
-            values = [azure_chunked_value(data['value'])]
+        # Not using data as some versions of octoDNS leave empty values out of it
+        values = azure_chunked_values(self._record.values)
 
         for v in values:
             if isinstance(v, list):

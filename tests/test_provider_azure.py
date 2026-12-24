@@ -719,6 +719,19 @@ class Test_AzureRecord(TestCase):
             octo = _AzureRecord('TestAzure', octo_records[i])
             assert azure_records[i]._equals(octo)
 
+    def test_txt_empty_values(self):
+        for values in ([''], ['', 'foo']):
+            record = Record.new(
+                zone_public,
+                'txt-empty',
+                {'ttl': 60, 'type': 'TXT', 'values': values},
+            )
+            azure_record = _AzureRecord('TestAzure', record)
+            self.assertEqual(
+                [[v] for v in values],
+                [r.value for r in azure_record.params['txt_records']],
+            )
+
 
 class Test_DynamicAzureRecord(TestCase):
     def test_azure_record(self):
@@ -1405,6 +1418,15 @@ class TestAzureDnsProvider(TestCase):
 
         self.assertEqual(len(zone_public.records), 17)
         self.assertTrue(exists)
+
+    def test_populate_txt_empty_values(self):
+        provider = self._get_provider()
+        record_set = RecordSet(
+            txt_records=[TxtRecord(value=['']), TxtRecord(value=['foo'])]
+        )
+        self.assertEqual(
+            {'values': ['', 'foo']}, provider._data_for_TXT(record_set)
+        )
 
     def test_azure_zones(self):
         provider = self._get_provider()
