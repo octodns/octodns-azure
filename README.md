@@ -89,6 +89,8 @@ For management of DNS zones on [Azure Private DNS](https://learn.microsoft.com/e
 
 AzureProvider supports A, AAAA, CAA, CNAME, MX, NS, PTR, SRV, and TXT
 
+Azure doesn't support empty TXT values. By default, planning fails. If `strict_supports` is `false`, the provider logs a warning and omits them. If a record has only empty values, the whole record is omitted, which deletes any existing TXT record with that name.
+
 #### Root NS Records
 
 AzureProvider supports root NS record management, but Azure requires that its own name servers are present in the list. If your configured name servers does not include them the provider will still leave them in place to comply.
