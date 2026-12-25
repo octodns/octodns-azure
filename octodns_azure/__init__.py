@@ -879,15 +879,7 @@ class AzureBaseProvider(BaseProvider):
 
     def _process_desired_zone(self, desired):
         for record in desired.records:
-            if (
-                record.ignored
-                or self.id in record.excluded
-                or (record.included and self.id not in record.included)
-            ):
-                # Not managed here. Removing it from desired would plan a
-                # delete of the existing record.
-                continue
-            elif record._type == 'TXT' and '' in record.values:
+            if record._type == 'TXT' and '' in record.values:
                 # The API rejects the whole record set if any value is empty
                 msg = f'empty TXT values not supported for {record.fqdn}'
                 values = [v for v in record.values if v]
