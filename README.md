@@ -95,6 +95,8 @@ AzureProvider supports A, AAAA, CAA, CNAME, DS, MX, NS, PTR, SRV, and TXT. Azure
 
 Azure only has DS record sets in its `2023-07-01-preview` API version, so AzureProvider reads and writes DS record sets through that version and every other type through its default version. Listing a zone's records takes one extra request for its DS record sets.
 
+Azure doesn't support empty TXT values. By default, planning fails. If `strict_supports` is `false`, the provider logs a warning and omits them. If a record has only empty values, the whole record is omitted, which deletes any existing TXT record with that name.
+
 #### Root NS Records
 
 AzureProvider supports root NS record management, but Azure requires that its own name servers are present in the list. If your configured name servers does not include them the provider will still leave them in place to comply.

@@ -10,4 +10,4 @@ export ARM_CLIENT_SECRET=
 export ARM_TENANT_ID=
 export ARM_SUBSCRIPTION_ID=
 
-pytest --disable-network "$@"
+pytest --disable-socket "$@"
