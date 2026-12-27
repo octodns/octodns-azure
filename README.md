@@ -77,6 +77,10 @@ providers:
     # defaults to: https://management.azure.com
     # docs: https://docs.microsoft.com/en-us/python/api/azure-mgmt-resource/azure.mgmt.resource.applicationclient?view=azure-python#parameters
     #base_url: https://management.azure.com
+    # How long, in seconds, apply waits for Azure to finish signing or
+    # unsigning a zone. Only used for zones with DNSSEC configured.
+    # Default 900
+    #dnssec_timeout: 900
 ```
 
 The variables starting with `env/` above can be hidden in environment variables and octoDNS will automatically search for them in the shell. It is possible to also hard-code into the config file: eg, resource_group.
@@ -87,7 +91,9 @@ For management of DNS zones on [Azure Private DNS](https://learn.microsoft.com/e
 
 #### Records
 
-AzureProvider supports A, AAAA, CAA, CNAME, MX, NS, PTR, SRV, and TXT
+AzureProvider supports A, AAAA, CAA, CNAME, DS, MX, NS, PTR, SRV, and TXT. AzurePrivateProvider supports the same types except DS.
+
+Azure only has DS record sets in its `2023-07-01-preview` API version, so AzureProvider reads and writes DS record sets through that version and every other type through its default version. Listing a zone's records takes one extra request for its DS record sets.
 
 Azure doesn't support empty TXT values. By default, planning fails. If `strict_supports` is `false`, the provider logs a warning and omits them. If a record has only empty values, the whole record is omitted, which deletes any existing TXT record with that name.
 
@@ -120,6 +126,28 @@ AzureProvider supports the following healthcheck options for dynamic records (fr
         timeout: 7
         num_failures: 4
 ```
+
+#### DNSSEC
+
+AzureProvider can sign and unsign public zones through the zone's `dnssec` config in octoDNS. This relies on DNSSEC support in octoDNS core that hasn't been released yet. With octoDNS releases that don't have it, AzureProvider works as before and offers no DNSSEC. Azure Private DNS zones can't be signed.
+
+```yaml
+zones:
+  example.com.:
+    sources:
+      - config
+    targets:
+      - azure
+    dnssec:
+      enabled: true
+```
+
+* Azure generates and manages the keys. It signs with ECDSAP256SHA256 (algorithm 13) only and uses compact NSEC for denial of existence. It rolls the zone-signing key automatically.
+* Signing and unsigning are long-running operations. Apply starts them after the zone's record changes and waits for up to `dnssec_timeout` seconds. If one hasn't finished by then, apply logs a warning and carries on. The operation keeps running at Azure, and later plans report it as in progress and plan no DNSSEC change for the zone until it finishes.
+* If Azure reports that an earlier operation failed or was canceled, every plan logs a warning with that state and plans the configured operation again. `octodns-dnssec` shows the same warning. If the warning keeps coming back, the operation keeps failing at Azure; check the zone there.
+* After an enable, apply points at `octodns-dnssec --output-format records` for the zone's DS records. Run it once Azure has finished signing; until then Azure has no keys and it reports none. Once Azure's nameservers are the only ones in the zone's delegation, publish the DS records at your registrar or in the parent zone to turn on validation. When octoDNS manages the parent zone, `--output-format records` prints them as a DS record for the parent zone's YAML.
+* Azure doesn't report a state for each key, so every key it reports is taken as in the zone's DNSKEY RRset.
+* Uses the Azure DNS `2023-07-01-preview` API version for DNSSEC operations and DS records only. The credential needs the `Microsoft.Network/dnszones/dnssecConfigs/default/read`, `/write`, and `/delete` permissions.
 
 ### Development
 
