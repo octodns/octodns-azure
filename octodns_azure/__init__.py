@@ -2126,13 +2126,15 @@ class AzureProvider(AzureBaseProvider):
         delete(resource_group, zone_name, relative_record_set_name, record_type)
 
     def _data_for_DS(self, azrecord):
+        # digests lowercased the way current octoDNS core does, so older core
+        # doesn't see a change against a lowercase config
         return {
             'values': [
                 {
                     'key_tag': r.key_tag,
                     'algorithm': r.algorithm,
                     'digest_type': r.digest.algorithm_type,
-                    'digest': r.digest.value,
+                    'digest': r.digest.value.lower(),
                 }
                 for r in azrecord.ds_records
             ]
@@ -2292,10 +2294,9 @@ class AzureProvider(AzureBaseProvider):
         poller = self._dnssec_client.dnssec_configs.begin_create_or_update(
             self._resource_group, zone_name
         )
+        # core's apply points at octodns-dnssec for the DS records once this
+        # returns
         self._dnssec_wait(poller, zone, 'enable')
-        # core's, best effort. If the enable is still running Azure has no
-        # keys yet and it says the DS records can be retrieved later.
-        self._dnssec_log_ds(zone)
 
     def _dnssec_stop_signing(self, zone):
         zone_name = zone.name[:-1]

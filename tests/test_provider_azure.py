@@ -42,6 +42,7 @@ from msrestazure.azure_exceptions import CloudError
 from octodns.provider import ProviderException, SupportsException
 from octodns.provider.base import BaseProvider, Plan
 from octodns.record import Create, Delete, Record, Update
+from octodns.record.ds import DsValue
 from octodns.zone import Zone
 
 from octodns_azure import (
@@ -60,6 +61,14 @@ from octodns_azure import (
 
 # Released octoDNS core doesn't have DNSSEC support yet
 octodns_supports_dnssec = hasattr(BaseProvider, '_dnssec_state')
+# octoDNS core lowercases DS digests in current releases, older ones keep
+# the case they're given
+DS_DIGESTS_LOWERCASED = (
+    DsValue(
+        {'key_tag': 1, 'algorithm': 13, 'digest_type': 2, 'digest': 'AB'}
+    ).digest
+    == 'ab'
+)
 
 
 class _DeferredResourceNotFoundPager:
@@ -4954,9 +4963,6 @@ class TestAzureDnssec(TestCase):
         # cached
         self.assertIs(self.dnssec_client, provider._dnssec_client)
         self.mock_client = mock_client
-        if not octodns_supports_dnssec:
-            # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
-            provider._dnssec_log_ds = Mock()
         return provider
 
     def _zone(self, enabled=True, exists=True, provider=None):
@@ -5022,19 +5028,15 @@ class TestAzureDnssec(TestCase):
         return poller
 
     def _plan(self, zone, operations, state=None):
-        plan = Plan(
-            zone,
-            zone,
-            [],
-            True,
-            meta={
-                'dnssec': {
-                    'state': state or {'signing': False},
-                    'enabled': True,
-                    'operations': operations,
-                }
-            },
-        )
+        # meta set after construction, Plan only takes it from octoDNS 1.11
+        plan = Plan(zone, zone, [], True)
+        plan.meta = {
+            'dnssec': {
+                'state': state or {'signing': False},
+                'enabled': True,
+                'operations': operations,
+            }
+        }
         # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
         if not hasattr(Plan, 'dnssec_meta'):
             # released core's Plan has no dnssec_meta, set what core's would
@@ -5359,7 +5361,6 @@ class TestAzureDnssec(TestCase):
 
     def test_apply_enable(self):
         provider = self._get_provider(dnssec_timeout=42)
-        provider._dnssec_log_ds = Mock()
         zone = self._zone(provider=provider)
         begin = self.dnssec_client.dnssec_configs.begin_create_or_update
         poller = self._poller()
@@ -5375,50 +5376,31 @@ class TestAzureDnssec(TestCase):
             'enabling DNSSEC for unit.tests., waiting up to 42s',
             '\n'.join(logs.output),
         )
-        provider._dnssec_log_ds.assert_called_once_with(zone)
+        # the provider doesn't look up or log the DS records itself
+        self.dnssec_client.dnssec_configs.get.assert_not_called()
 
     # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
     @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
-    def test_apply_enable_logs_ds(self):
-        provider = self._get_provider()
-        zone = self._zone(provider=provider)
-        begin = self.dnssec_client.dnssec_configs.begin_create_or_update
-        begin.return_value = self._poller()
-        get = self.dnssec_client.dnssec_configs.get
-        get.return_value = self._signed_config()
+    def test_apply_enable_points_at_octodns_dnssec(self):
+        for done, status in ((True, 'Succeeded'), (False, 'InProgress')):
+            provider = self._get_provider(dnssec_timeout=5)
+            zone = self._zone(provider=provider)
+            dnssec_configs = self.dnssec_client.dnssec_configs
+            dnssec_configs.begin_create_or_update.return_value = self._poller(
+                done=done, status=status
+            )
 
-        with self.assertLogs(provider.log, level='INFO') as logs:
-            provider.apply(self._plan(zone, ['enable']))
-        output = '\n'.join(logs.output).upper()
-        self.assertIn(f'61465 13 2 {self.KSK_DS_DIGEST}', output)
-        # only the KSK has a DS
-        self.assertNotIn('59408 13 2', output)
-
-        # retrieving the keys fails, the apply doesn't
-        get.side_effect = HttpResponseError('boom')
-        with self.assertLogs(provider.log, level='WARNING') as logs:
-            provider.apply(self._plan(zone, ['enable']))
-        self.assertIn('DS records not logged', logs.output[0])
-
-    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
-    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
-    def test_apply_enable_timeout_ds_not_ready(self):
-        provider = self._get_provider(dnssec_timeout=5)
-        zone = self._zone(provider=provider)
-        dnssec_configs = self.dnssec_client.dnssec_configs
-        dnssec_configs.begin_create_or_update.return_value = self._poller(
-            done=False, status='InProgress'
-        )
-        # Azure is still creating the keys
-        dnssec_configs.get.return_value = self._config('Creating', [])
-
-        with self.assertLogs(provider.log, level='INFO') as logs:
-            provider.apply(self._plan(zone, ['enable']))
-        output = '\n'.join(logs.output)
-        self.assertIn('still waiting for Azure to enable DNSSEC', output)
-        self.assertIn('not ready to publish at the parent', output)
-        self.assertIn('octodns-dnssec', output)
-        self.assertNotIn(' 13 2 ', output)
+            # finished or still running, core's apply points at
+            # octodns-dnssec for the DS records and the provider logs none
+            with self.assertLogs(provider.log, level='INFO') as logs:
+                provider.apply(self._plan(zone, ['enable']))
+            output = '\n'.join(logs.output)
+            self.assertIn('octodns-dnssec --output-format records', output)
+            self.assertNotIn(' 13 2 ', output)
+            dnssec_configs.get.assert_not_called()
+            self.assertEqual(
+                not done, 'still waiting for Azure to enable DNSSEC' in output
+            )
 
     def test_apply_enable_new_zone(self):
         provider = self._get_provider()
@@ -5576,19 +5558,14 @@ class TestAzureDnssec(TestCase):
         # dnssec.enabled are ignored, Plan.dnssec_meta is None for it
         unconfigured = Zone('unit.tests.', [])
         unconfigured.dnssec = {}
-        plan = Plan(
-            unconfigured,
-            unconfigured,
-            [],
-            True,
-            meta={
-                'dnssec': {
-                    'state': {'signing': False},
-                    'enabled': None,
-                    'operations': ['enable'],
-                }
-            },
-        )
+        plan = Plan(unconfigured, unconfigured, [], True)
+        plan.meta = {
+            'dnssec': {
+                'state': {'signing': False},
+                'enabled': None,
+                'operations': ['enable'],
+            }
+        }
         provider.apply(plan)
 
         # octoDNS before 1.11, Plan has no meta at all
@@ -5690,16 +5667,20 @@ class TestAzureDnssec(TestCase):
             ],
         )
 
-        # the same record from config has no changes against it, even
-        # though Azure's digest is upper case
-        desired = Zone('unit.tests.', [])
-        desired.add_record(
-            self._ds_record(
-                desired,
-                [(61465, 13, 2, self.KSK_DS_DIGEST), (61465, 13, 4, 'AB' * 48)],
+        # the same record from config has no changes against it, though
+        # Azure's digest is upper case. Current core lowercases a config's
+        # digests too, older core compares them as written.
+        digests = [(self.KSK_DS_DIGEST.lower(), 'ab' * 48)]
+        if DS_DIGESTS_LOWERCASED:
+            digests.append((self.KSK_DS_DIGEST, 'AB' * 48))
+        for sha256, sha384 in digests:
+            desired = Zone('unit.tests.', [])
+            desired.add_record(
+                self._ds_record(
+                    desired, [(61465, 13, 2, sha256), (61465, 13, 4, sha384)]
+                )
             )
-        )
-        self.assertEqual([], ds.changes(desired.records.pop(), provider) or [])
+            self.assertFalse(ds.changes(desired.records.pop(), provider))
 
     def test_ds_populate_missing_zone(self):
         provider = self._get_provider()
@@ -5727,7 +5708,8 @@ class TestAzureDnssec(TestCase):
         self.assertEqual(61465, value.key_tag)
         self.assertEqual(13, value.algorithm)
         self.assertEqual(2, value.digest.algorithm_type)
-        self.assertEqual(self.KSK_DS_DIGEST.lower(), value.digest.value)
+        # whatever the config's case, older octoDNS core doesn't lowercase it
+        self.assertEqual(self.KSK_DS_DIGEST.lower(), value.digest.value.lower())
 
         # update
         dnssec_record_sets.reset_mock()

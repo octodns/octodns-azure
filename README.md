@@ -129,7 +129,7 @@ AzureProvider supports the following healthcheck options for dynamic records (fr
 
 #### DNSSEC
 
-AzureProvider can sign and unsign public zones through the zone's `dnssec` config in octoDNS. This relies on DNSSEC support in octoDNS core that hasn't been released yet. Azure Private DNS zones can't be signed.
+AzureProvider can sign and unsign public zones through the zone's `dnssec` config in octoDNS. This relies on DNSSEC support in octoDNS core that hasn't been released yet. With octoDNS releases that don't have it, AzureProvider works as before and offers no DNSSEC. Azure Private DNS zones can't be signed.
 
 ```yaml
 zones:
@@ -145,10 +145,9 @@ zones:
 * Azure generates and manages the keys. It signs with ECDSAP256SHA256 (algorithm 13) only and uses compact NSEC for denial of existence. It rolls the zone-signing key automatically.
 * Signing and unsigning are long-running operations. Apply starts them after the zone's record changes and waits for up to `dnssec_timeout` seconds. If one hasn't finished by then, apply logs a warning and carries on. The operation keeps running at Azure, and later plans report it as in progress and plan no DNSSEC change for the zone until it finishes.
 * If Azure reports that an earlier operation failed or was canceled, every plan logs a warning with that state and plans the configured operation again. `octodns-dnssec` shows the same warning. If the warning keeps coming back, the operation keeps failing at Azure; check the zone there.
-* After signing a zone, apply logs its DS records at INFO, on a best-effort basis. Once Azure's nameservers are the only ones in the zone's delegation, add one of them at your registrar or in the parent zone to turn on validation. When octoDNS manages the parent zone, `octodns-dnssec --output-format records` prints them as a DS record for the parent zone's YAML.
-* If signing is still in progress when apply stops waiting, the DS records aren't available yet and apply logs that instead. Run `octodns-dnssec` once Azure has finished signing to get them.
-* Azure doesn't report a state for each key, so `octodns-dnssec --verify` expects every key it reports to be served. Azure's keys are only reported once signing has finished. While Azure is still turning signing on, or after an operation failed or was canceled, the provider reports no keys and `--verify` skips its comparisons with them.
-* Uses the Azure DNS `2023-07-01-preview` API version for DNSSEC operations only. The credential needs the `Microsoft.Network/dnszones/dnssecConfigs/default/read`, `/write`, and `/delete` permissions.
+* After an enable, apply points at `octodns-dnssec --output-format records` for the zone's DS records. Run it once Azure has finished signing; until then Azure has no keys and it reports none. Once Azure's nameservers are the only ones in the zone's delegation, publish the DS records at your registrar or in the parent zone to turn on validation. When octoDNS manages the parent zone, `--output-format records` prints them as a DS record for the parent zone's YAML.
+* Azure doesn't report a state for each key, so every key it reports is taken as in the zone's DNSKEY RRset.
+* Uses the Azure DNS `2023-07-01-preview` API version for DNSSEC operations and DS records only. The credential needs the `Microsoft.Network/dnszones/dnssecConfigs/default/read`, `/write`, and `/delete` permissions.
 
 ### Development
 
