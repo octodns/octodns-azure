@@ -1481,21 +1481,49 @@ class AzureProvider(AzureBaseProvider):
 
         return super()._process_desired_zone(desired)
 
+    def _unmanaged_profiles(self, desired):
+        '''
+        Returns the profiles that belong to live records we don't manage, as a
+        dict of profile id to record fqdn. Ids aren't case-sensitive, so they're
+        lowercase here.
+        '''
+        aliases = self._tm_aliases.get(desired.name[:-1], {})
+        # a copy, planning another zone concurrently may be adding to it
+        profiles = dict(self._traffic_managers)
+        profiles = {k.lower(): v for k, v in profiles.items()}
+        unmanaged = {}
+        for record in desired.records:
+            if self._manages(record):
+                continue
+            root_id = aliases.get((record.name, record._type), '').lower()
+            root_name = _root_traffic_manager_name(record).lower()
+            if root_id.split('/')[-1] != root_name:
+                # not live, or aliased by hand to a profile that isn't its own
+                continue
+            pending = [root_id]
+            while pending:
+                profile_id = pending.pop()
+                if profile_id in unmanaged or profile_id not in profiles:
+                    continue
+                if not profile_id.split('/')[-1].startswith(root_name):
+                    # nested by hand, not one of its own
+                    continue
+                unmanaged[profile_id] = record.fqdn
+                pending.extend(
+                    ep.target_resource_id.lower()
+                    for ep in profiles[profile_id].endpoints
+                    if ep.target_resource_id
+                )
+
+        return unmanaged
+
     def _extra_changes(self, existing, desired, changes):
         changed = set(c.record for c in changes)
 
         log = self.log.info
         seen_profiles = {}
         extra = []
-
-        # Profiles that live records we don't manage are aliased to, by id. Ids
-        # aren't case-sensitive.
-        tm_aliases = self._tm_aliases.get(desired.name[:-1], {})
-        unmanaged_profiles = {
-            tm_aliases[(r.name, r._type)].lower(): r.fqdn
-            for r in desired.records
-            if not self._manages(r) and (r.name, r._type) in tm_aliases
-        }
+        unmanaged_profiles = self._unmanaged_profiles(desired)
 
         for record in desired.records:
             if not self._manages(record):
