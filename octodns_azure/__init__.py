@@ -45,6 +45,12 @@ from octodns.record import GeoCodes, Record, Update
 # TODO: remove __VERSION__ with the next major version release
 __version__ = __VERSION__ = '1.2.0'
 
+# Record.managed_by and the record argument to supports_warn_or_except
+# both arrived after octoDNS 1.23.0. This flag and the helpers that use
+# it can be removed once octodns>1.23.0 is this provider's minimum
+# required version.
+_HAS_MANAGED_BY = hasattr(Record, 'managed_by')
+
 
 class AzureException(ProviderException):
     pass
@@ -695,6 +701,15 @@ class AzureBaseProvider(BaseProvider):
                 )
         return self.__client_credential
 
+    def _manages(self, record):
+        return record.managed_by(self.id) if _HAS_MANAGED_BY else True
+
+    def _supports_warn_or_except(self, msg, fallback, record):
+        if _HAS_MANAGED_BY:
+            self.supports_warn_or_except(msg, fallback, record=record)
+        else:
+            self.supports_warn_or_except(msg, fallback)
+
     @property
     def _azure_zones(self):
         if self.__azure_zones is None:
@@ -884,11 +899,13 @@ class AzureBaseProvider(BaseProvider):
                 msg = f'empty TXT values not supported for {record.fqdn}'
                 values = [v for v in record.values if v]
                 if values:
-                    self.supports_warn_or_except(msg, 'omitting them')
+                    self._supports_warn_or_except(msg, 'omitting them', record)
                     record = record.copy()
                     record.values = values
                     desired.add_record(record, replace=True)
-                else:
+                elif self._manages(record):
+                    # removing an unmanaged record would make plan delete a
+                    # live copy
                     self.supports_warn_or_except(msg, 'omitting record')
                     desired.remove_record(record)
 
@@ -1020,6 +1037,8 @@ class AzureProvider(AzureBaseProvider):
         # other than a Traffic Manager profile; we don't support those, see
         # _populate_record and _process_desired_zone below.
         self._unsupported_aliases = defaultdict(dict)
+        # same keys, for the aliases that do point at a Traffic Manager profile
+        self._tm_aliases = defaultdict(dict)
 
     @property
     def dns_client(self):
@@ -1101,10 +1120,12 @@ class AzureProvider(AzureBaseProvider):
         # clear out anything we noticed last time around so that a record
         # that's since been fixed or removed in Azure doesn't linger here
         self._unsupported_aliases.pop(zone.name[:-1], None)
+        self._tm_aliases.pop(zone.name[:-1], None)
         return super().populate(zone, target=target, lenient=lenient)
 
     def _populate_record(self, zone, azrecord, lenient=False):
         typ = _parse_azure_type(azrecord.type)
+        target_id = None
         if typ in ('A', 'AAAA', 'CNAME'):
             target_id = getattr(azrecord.target_resource, 'id', None)
             if target_id and not _is_tm_profile_id(target_id):
@@ -1127,7 +1148,12 @@ class AzureProvider(AzureBaseProvider):
                 ] = target_id
                 return None
 
-        return super()._populate_record(zone, azrecord, lenient=lenient)
+        record = super()._populate_record(zone, azrecord, lenient=lenient)
+        if target_id:
+            self._tm_aliases[zone.name[:-1]][
+                (record.name, record._type)
+            ] = target_id
+        return record
 
     def _data_for_A(self, azrecord):
         if azrecord.a_records is None:
@@ -1405,7 +1431,8 @@ class AzureProvider(AzureBaseProvider):
             required_values = self._required_root_ns_values[zone_name]
         except KeyError:
             required_values = set()
-            self.log.warning(
+            log = self.log.warning if self._manages(record) else self.log.debug
+            log(
                 '_ensure_required_root_ns_values: required root '
                 f'NS values for {zone_name} unavailable, likely '
                 'a zone that has not been created yet'
@@ -1424,7 +1451,7 @@ class AzureProvider(AzureBaseProvider):
         )
         for record in desired.records:
             key = (record.name, record._type)
-            if key in unsupported_aliases:
+            if key in unsupported_aliases and self._manages(record):
                 target_id = unsupported_aliases[key]
                 raise AzureException(
                     f'{record.fqdn} {record._type} is an Azure alias to '
@@ -1444,14 +1471,51 @@ class AzureProvider(AzureBaseProvider):
                         + f'from {record.fqdn}'
                     )
                     fallback = 'adding them'
-                    self.supports_warn_or_except(msg, fallback)
+                    self._supports_warn_or_except(msg, fallback, record)
                     desired.add_record(record, replace=True)
             elif protocol not in ('HTTP', 'HTTPS', 'TCP'):
-                msg = f'healthcheck protocol "{protocol}" not supported'
-                # no workable fallbacks so straight error
-                raise SupportsException(f'{self.id}: {msg}')
+                if self._manages(record):
+                    msg = f'healthcheck protocol "{protocol}" not supported'
+                    # no workable fallbacks so straight error
+                    raise SupportsException(f'{self.id}: {msg}')
 
         return super()._process_desired_zone(desired)
+
+    def _unmanaged_profiles(self, desired):
+        '''
+        Returns the profiles that belong to live records we don't manage, as a
+        dict of profile id to record fqdn. Ids aren't case-sensitive, so they're
+        lowercase here.
+        '''
+        aliases = self._tm_aliases.get(desired.name[:-1], {})
+        # a copy, planning another zone concurrently may be adding to it
+        profiles = dict(self._traffic_managers)
+        profiles = {k.lower(): v for k, v in profiles.items()}
+        unmanaged = {}
+        for record in desired.records:
+            if self._manages(record):
+                continue
+            root_id = aliases.get((record.name, record._type), '').lower()
+            root_name = _root_traffic_manager_name(record).lower()
+            if root_id.split('/')[-1] != root_name:
+                # not live, or aliased by hand to a profile that isn't its own
+                continue
+            pending = [root_id]
+            while pending:
+                profile_id = pending.pop()
+                if profile_id in unmanaged or profile_id not in profiles:
+                    continue
+                if not profile_id.split('/')[-1].startswith(root_name):
+                    # nested by hand, not one of its own
+                    continue
+                unmanaged[profile_id] = record.fqdn
+                pending.extend(
+                    ep.target_resource_id.lower()
+                    for ep in profiles[profile_id].endpoints
+                    if ep.target_resource_id
+                )
+
+        return unmanaged
 
     def _extra_changes(self, existing, desired, changes):
         changed = set(c.record for c in changes)
@@ -1459,7 +1523,13 @@ class AzureProvider(AzureBaseProvider):
         log = self.log.info
         seen_profiles = {}
         extra = []
+        unmanaged_profiles = self._unmanaged_profiles(desired)
+
         for record in desired.records:
+            if not self._manages(record):
+                # an Update would write its record and profiles
+                continue
+
             if not getattr(record, 'dynamic', False):
                 # Already changed, or not dynamic, no need to check it
                 continue
@@ -1487,6 +1557,16 @@ class AzureProvider(AzureBaseProvider):
                             f'endpoint {ep.target}'
                         )
                     endpoints.add(ep.target)
+
+                unmanaged = unmanaged_profiles.get(profile.id.lower())
+                if unmanaged:
+                    # syncing would overwrite the unmanaged record's profile
+                    raise AzureException(
+                        'Collision in Traffic Manager names detected: '
+                        f'{record.fqdn} wants to use {name}, which '
+                        f'{unmanaged} is using and is not managed by this '
+                        'target'
+                    )
 
                 if name in seen_profiles:
                     # exit if a possible collision is detected, even though

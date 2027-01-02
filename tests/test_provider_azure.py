@@ -36,8 +36,10 @@ from azure.mgmt.trafficmanager.models import (
     MonitorConfigCustomHeadersItem,
     Profile,
 )
+from helpers import UNMANAGED, with_managed_by, without_managed_by
 from msrestazure.azure_exceptions import CloudError
 
+from octodns.processor.base import BaseProcessor
 from octodns.provider import SupportsException
 from octodns.provider.base import Plan
 from octodns.record import Create, Delete, Record, Update
@@ -4914,3 +4916,612 @@ class TestPrivateAzureDnsProvider(TestCase):
         self.assertFalse(exists)
 
         self.assertEqual(len(zone.records), 0)
+
+
+class TestUnmanaged(TestCase):
+    MANAGED = ({}, {'included': ['mock_id']})
+
+    _public = TestAzureDnsProvider._get_provider
+    _private = TestPrivateAzureDnsProvider._get_provider
+
+    def _provider(self, live=(), private=False, strict_supports=True):
+        provider = self._private() if private else self._public()
+        provider.strict_supports = strict_supports
+        record_sets = provider.dns_client.record_sets
+        for lister in (record_sets.list, record_sets.list_by_dns_zone):
+            lister.return_value = live
+        return provider
+
+    def _live(self, name, _type, **kwargs):
+        record_set = RecordSet(ttl=60, **kwargs)
+        record_set.name, record_set.type = name, _type
+        record_set.fqdn = f'{name}.unit.tests.'
+        return record_set
+
+    def _zone(self, *records, zone_name='unit.tests.'):
+        # each is (name, type, data, octodns config)
+        zone = Zone(zone_name, [])
+        for name, _type, data, octodns in records:
+            data = {'ttl': 60, 'type': _type, **data, 'octodns': octodns}
+            zone.add_record(Record.new(zone, name, data, lenient=True))
+        return zone
+
+    def _changes(self, plan):
+        return [(c.__class__, c.record.name) for c in plan.changes]
+
+    def _levels(self, provider, desired, msg):
+        # levels of the messages containing msg that planning logs
+        with self.assertLogs(provider.log, level='DEBUG') as logs:
+            provider.plan(desired)
+        return [r.levelname for r in logs.records if msg in r.getMessage()]
+
+    def _live_txt(self):
+        return [self._live('txt', 'TXT', txt_records=[TxtRecord(value=['v'])])]
+
+    @with_managed_by()
+    def test_txt_all_empty(self):
+        for private in (False, True):
+            for octodns in UNMANAGED:
+                provider = self._provider(self._live_txt(), private)
+                desired = self._zone(('txt', 'TXT', {'value': ''}, octodns))
+                # no Delete
+                self.assertIsNone(provider.plan(desired))
+                provider.strict_supports = False
+                self.assertEqual(
+                    [], self._levels(provider, desired, 'empty TXT')
+                )
+
+            for octodns in self.MANAGED:
+                provider = self._provider(self._live_txt(), private)
+                desired = self._zone(('txt', 'TXT', {'value': ''}, octodns))
+                with self.assertRaises(SupportsException):
+                    provider.plan(desired)
+                provider.strict_supports = False
+                self.assertEqual(
+                    [(Delete, 'txt')], self._changes(provider.plan(desired))
+                )
+
+    @with_managed_by()
+    def test_txt_some_empty(self):
+        data = {'values': ['', 'foo']}
+        for private in (False, True):
+            for octodns in UNMANAGED:
+                provider = self._provider(self._live_txt(), private)
+                desired = self._zone(('txt', 'TXT', data, octodns))
+                self.assertIsNone(provider.plan(desired))
+                got = provider._process_desired_zone(desired.copy())
+                self.assertEqual([['foo']], [r.values for r in got.records])
+                provider.strict_supports = False
+                self.assertEqual(
+                    ['DEBUG'], self._levels(provider, desired, 'empty TXT')
+                )
+
+            for octodns in self.MANAGED:
+                provider = self._provider(self._live_txt(), private)
+                desired = self._zone(('txt', 'TXT', data, octodns))
+                with self.assertRaises(SupportsException):
+                    provider.plan(desired)
+
+    @with_managed_by()
+    def test_unsupported_alias(self):
+        target = SubResource(id='/providers/Microsoft.Cdn/profiles/door')
+        live = [self._live('www', 'A', target_resource=target)]
+        for octodns in UNMANAGED:
+            desired = self._zone(('www', 'A', {'value': '1.1.1.1'}, octodns))
+            self.assertIsNone(self._provider(live).plan(desired))
+        for octodns in self.MANAGED:
+            desired = self._zone(('www', 'A', {'value': '1.1.1.1'}, octodns))
+            with self.assertRaises(AzureException) as ctx:
+                self._provider(live).plan(desired)
+            self.assertIn('is an Azure alias to', str(ctx.exception))
+
+    @with_managed_by()
+    def test_healthcheck_protocol(self):
+        icmp = {'healthcheck': {'protocol': 'ICMP'}}
+        for octodns in UNMANAGED:
+            desired = self._zone(
+                ('www', 'A', {'value': '1.1.1.1'}, {**icmp, **octodns})
+            )
+            self.assertIsNone(self._provider().plan(desired))
+        for octodns in self.MANAGED:
+            desired = self._zone(
+                ('www', 'A', {'value': '1.1.1.1'}, {**icmp, **octodns})
+            )
+            with self.assertRaises(SupportsException) as ctx:
+                self._provider().plan(desired)
+            self.assertIn('healthcheck protocol', str(ctx.exception))
+
+    ROOT_NS = {'value': 'ns1.unit.tests.'}
+    REQUIRED = 'ns1-1.azure-dns.com.'
+
+    def _live_root_ns(self):
+        values = [NsRecord(nsdname=self.REQUIRED)]
+        return [self._live('@', 'NS', ns_records=values)]
+
+    @with_managed_by()
+    def test_root_ns(self):
+        for octodns in UNMANAGED:
+            provider = self._provider(self._live_root_ns())
+            desired = self._zone(('', 'NS', self.ROOT_NS, octodns))
+            self.assertIsNone(provider.plan(desired))
+            got = provider._process_desired_zone(desired.copy())
+            self.assertEqual(
+                [[self.REQUIRED, 'ns1.unit.tests.']],
+                [r.values for r in got.records],
+            )
+            provider.strict_supports = False
+            self.assertEqual(
+                ['DEBUG'], self._levels(provider, desired, 'NS values missing')
+            )
+
+        for octodns in self.MANAGED:
+            provider = self._provider(self._live_root_ns())
+            desired = self._zone(('', 'NS', self.ROOT_NS, octodns))
+            with self.assertRaises(SupportsException):
+                provider.plan(desired)
+            provider.strict_supports = False
+            self.assertEqual(
+                [(Update, '')], self._changes(provider.plan(desired))
+            )
+
+    @with_managed_by()
+    def test_root_ns_new_zone(self):
+        for configs, level in ((UNMANAGED, 'DEBUG'), (self.MANAGED, 'WARNING')):
+            for octodns in configs:
+                provider = self._provider(_DeferredResourceNotFoundPager())
+                desired = self._zone(('', 'NS', self.ROOT_NS, octodns))
+                self.assertEqual(
+                    [level], self._levels(provider, desired, 'unavailable')
+                )
+
+    DYNAMIC = {
+        'value': 'default.unit.tests.',
+        'dynamic': {
+            'pools': {'one': {'values': [{'value': 'one.unit.tests.'}]}},
+            'rules': [{'pool': 'one'}],
+        },
+    }
+
+    def _tm_provider(
+        self, *live, _type='CNAME', simple=(), change_id=lambda i: i
+    ):
+        # live is (name, dynamic data, name of the record whose profiles it's
+        # aliased to), simple are names that are live without an alias
+        provider = self._provider()
+        profiles = {}
+        record_sets = []
+        for name, data, owner in live:
+            zone = self._zone((owner, _type, data, {}))
+            generated = provider._generate_traffic_managers(
+                next(iter(zone.records))
+            )
+            for profile in generated:
+                profile.id = change_id(profile.id)
+                for ep in profile.endpoints:
+                    if ep.target_resource_id:
+                        ep.target_resource_id = change_id(ep.target_resource_id)
+                profiles[profile.id] = profile
+            target = SubResource(id=generated[-1].id)
+            record_sets.append(self._live(name, _type, target_resource=target))
+        for name in simple:
+            record_sets.append(
+                self._live(
+                    name,
+                    'CNAME',
+                    target_resource=SubResource(),
+                    cname_record=CnameRecord(cname='default.unit.tests.'),
+                )
+            )
+        tm_client = provider._tm_client
+        tm_client.profiles.list_by_resource_group.return_value = list(
+            profiles.values()
+        )
+        lister = provider.dns_client.record_sets.list_by_dns_zone
+        lister.return_value = record_sets
+        return provider
+
+    def _dynamic_provider(self):
+        # `dyn` is live along with its profiles
+        return self._tm_provider(('dyn', self.DYNAMIC, 'dyn'))
+
+    def _writes(self, provider):
+        # names of the profiles and records that were written or deleted
+        profiles = provider._tm_client.profiles
+        record_sets = provider.dns_client.record_sets
+        return (
+            [c.args[1] for c in profiles.create_or_update.call_args_list],
+            [c.args[1] for c in profiles.delete.call_args_list],
+            [
+                c.kwargs['relative_record_set_name']
+                for c in record_sets.create_or_update.call_args_list
+            ],
+            [c.args[2] for c in record_sets.delete.call_args_list],
+        )
+
+    @with_managed_by()
+    def test_extra_changes(self):
+        # only visible in the profiles, so only _extra_changes sees it
+        differs = {'healthcheck': {'path': '/differs'}}
+        trigger = ('trigger', 'A', {'value': '1.1.1.1'}, {})
+
+        for octodns in UNMANAGED:
+            # one that's live and one that isn't
+            for name in ('dyn', 'missing'):
+                records = [
+                    (name, 'CNAME', self.DYNAMIC, {**differs, **octodns})
+                ]
+                if name == 'missing':
+                    records.append(('dyn', 'CNAME', self.DYNAMIC, {}))
+                provider = self._dynamic_provider()
+                self.assertIsNone(provider.plan(self._zone(*records)))
+
+                plan = provider.plan(self._zone(trigger, *records))
+                self.assertEqual([(Create, 'trigger')], self._changes(plan))
+                provider.apply(plan)
+                self.assertEqual(
+                    ([], [], ['trigger'], []), self._writes(provider)
+                )
+
+        for octodns in self.MANAGED:
+            provider = self._dynamic_provider()
+            plan = provider.plan(
+                self._zone(
+                    ('dyn', 'CNAME', self.DYNAMIC, {**differs, **octodns})
+                )
+            )
+            self.assertEqual([(Update, 'dyn')], self._changes(plan))
+            provider.apply(plan)
+            name = 'dyn--unit--tests'
+            self.assertIn(name, self._writes(provider)[0])
+
+    # records that _extra_changes raises for, and part of the message
+    INVALID = (
+        (
+            (
+                'dyn',
+                'A',
+                {
+                    'values': ['1.1.1.1', '2.2.2.2'],
+                    'dynamic': {
+                        'pools': {'one': {'values': [{'value': '3.3.3.3'}]}},
+                        'rules': [{'pool': 'one'}],
+                    },
+                },
+            ),
+            'multiple top-level values',
+        ),
+        (
+            (
+                'dyn',
+                'CNAME',
+                {
+                    'value': 'default.unit.tests.',
+                    'dynamic': {
+                        'pools': {
+                            'one': {
+                                'values': [{'value': 'same.unit.tests.'}],
+                                'fallback': 'two',
+                            },
+                            'two': {'values': [{'value': 'same.unit.tests.'}]},
+                        },
+                        'rules': [{'pool': 'one'}],
+                    },
+                },
+            ),
+            'duplicate endpoint',
+        ),
+    )
+
+    @with_managed_by()
+    def test_extra_changes_invalid(self):
+        for record, msg in self.INVALID:
+            for octodns in UNMANAGED:
+                desired = self._zone((*record, octodns))
+                self.assertIsNone(self._provider().plan(desired))
+            for octodns in self.MANAGED:
+                desired = self._zone((*record, octodns))
+                with self.assertRaises(AzureException) as ctx:
+                    self._provider().plan(desired)
+                self.assertIn(msg, str(ctx.exception))
+
+    @with_managed_by()
+    def test_extra_changes_collision(self):
+        # neither is live
+        managed = ('sub.www', 'CNAME', self.DYNAMIC, {})
+        for octodns in UNMANAGED:
+            desired = self._zone(
+                managed, ('sub--www', 'CNAME', self.DYNAMIC, octodns)
+            )
+            plan = self._provider().plan(desired)
+            self.assertEqual([(Create, 'sub.www')], self._changes(plan))
+        for octodns in self.MANAGED:
+            desired = self._zone(
+                managed, ('sub--www', 'CNAME', self.DYNAMIC, octodns)
+            )
+            with self.assertRaises(AzureException) as ctx:
+                self._provider().plan(desired)
+            self.assertIn('both want to use', str(ctx.exception))
+
+    # maps to the same profile names as `sub.www`
+    SAME_PROFILES = 'sub--www'
+
+    def _aliased_provider(self, *names, **kwargs):
+        # names are all live and aliased to the profiles for SAME_PROFILES
+        return self._tm_provider(
+            *[(name, self.DYNAMIC, self.SAME_PROFILES) for name in names],
+            **kwargs,
+        )
+
+    def _assert_unmanaged_collision(self, provider, desired):
+        with self.assertRaises(AzureException) as ctx:
+            provider.plan(desired)
+        self.assertEqual(
+            'Collision in Traffic Manager names detected: '
+            'sub.www.unit.tests. wants to use sub--www--unit--tests, which '
+            'sub--www.unit.tests. is using and is not managed by this target',
+            str(ctx.exception),
+        )
+
+    @with_managed_by()
+    def test_extra_changes_live_collision(self):
+        other = self.SAME_PROFILES
+        simple = {'value': 'default.unit.tests.'}
+        differs = {'healthcheck': {'path': '/differs'}}
+        for octodns in UNMANAGED:
+            unmanaged = (other, 'CNAME', self.DYNAMIC, octodns)
+            managed = ('sub.www', 'CNAME', self.DYNAMIC, {})
+
+            # Create
+            self._assert_unmanaged_collision(
+                self._aliased_provider(other), self._zone(managed, unmanaged)
+            )
+            # Update from simple to dynamic
+            self._assert_unmanaged_collision(
+                self._aliased_provider(other, simple=['sub.www']),
+                self._zone(managed, unmanaged),
+            )
+            # change to one that's already dynamic
+            self._assert_unmanaged_collision(
+                self._aliased_provider(other, 'sub.www'),
+                self._zone(
+                    ('sub.www', 'CNAME', self.DYNAMIC, differs), unmanaged
+                ),
+            )
+            # live as dynamic, simple in the config
+            self._assert_unmanaged_collision(
+                self._aliased_provider(other),
+                self._zone(managed, (other, 'CNAME', simple, octodns)),
+            )
+            # Azure's casing of the id isn't necessarily ours
+            self._assert_unmanaged_collision(
+                self._aliased_provider(other, change_id=str.upper),
+                self._zone(managed, unmanaged),
+            )
+
+    @with_managed_by()
+    def test_extra_changes_live_collision_A(self):
+        # unlike a CNAME's, its profile names have uppercase characters
+        data = {
+            'value': '1.1.1.1',
+            'dynamic': {
+                'pools': {'one': {'values': [{'value': '2.2.2.2'}]}},
+                'rules': [{'pool': 'one'}],
+            },
+        }
+        other = self.SAME_PROFILES
+        for octodns in UNMANAGED:
+            provider = self._tm_provider((other, data, other), _type='A')
+            desired = self._zone(
+                ('sub.www', 'A', data, {}), (other, 'A', data, octodns)
+            )
+            with self.assertRaises(AzureException) as ctx:
+                provider.plan(desired)
+            self.assertIn(
+                'wants to use sub--www--unit--tests-A, which '
+                'sub--www.unit.tests. is using',
+                str(ctx.exception),
+            )
+
+    @with_managed_by()
+    def test_extra_changes_collision_no_longer_live(self):
+        for octodns in UNMANAGED:
+            provider = self._aliased_provider(self.SAME_PROFILES)
+            desired = self._zone(
+                ('sub.www', 'CNAME', self.DYNAMIC, {}),
+                (self.SAME_PROFILES, 'CNAME', self.DYNAMIC, octodns),
+            )
+            self._assert_unmanaged_collision(provider, desired)
+
+            # removed in Azure in between plans
+            provider.dns_client.record_sets.list_by_dns_zone.return_value = []
+            plan = provider.plan(desired)
+            self.assertEqual([(Create, 'sub.www')], self._changes(plan))
+
+    DIFFERS = {'healthcheck': {'path': '/differs'}}
+
+    @with_managed_by()
+    def test_extra_changes_aliased_to_managed(self):
+        # unmanaged `foo` was aliased by hand to managed `bar`'s profile
+        bar = ('bar', 'CNAME', self.DYNAMIC)
+        for octodns in UNMANAGED:
+            foo = ('foo', 'CNAME', {'value': 'default.unit.tests.'}, octodns)
+            provider = self._tm_provider(
+                ('bar', self.DYNAMIC, 'bar'), ('foo', self.DYNAMIC, 'bar')
+            )
+            self.assertIsNone(provider.plan(self._zone((*bar, {}), foo)))
+
+            plan = provider.plan(self._zone((*bar, self.DIFFERS), foo))
+            self.assertEqual([(Update, 'bar')], self._changes(plan))
+
+            trigger = ('trigger', 'A', {'value': '1.1.1.1'}, {})
+            plan = provider.plan(self._zone((*bar, {}), foo, trigger))
+            self.assertEqual([(Create, 'trigger')], self._changes(plan))
+            provider.apply(plan)
+            self.assertEqual(([], [], ['trigger'], []), self._writes(provider))
+
+    # `www` with this has the profiles www--unit--tests,
+    # www--unit--tests-rule-a--unit--tests nested in it, and
+    # www--unit--tests-pool-a--unit--tests nested in that
+    NESTED = {
+        'value': 'default.unit.tests.',
+        'dynamic': {
+            'pools': {
+                'a--unit--tests': {
+                    'values': [
+                        {'value': 'one.unit.tests.'},
+                        {'value': 'two.unit.tests.'},
+                    ]
+                },
+                'world': {'values': [{'value': 'world.unit.tests.'}]},
+            },
+            'rules': [
+                {'geos': ['EU'], 'pool': 'a--unit--tests'},
+                {'pool': 'world'},
+            ],
+        },
+    }
+
+    @with_managed_by()
+    def test_extra_changes_nested_collision(self):
+        for octodns in UNMANAGED:
+            for name in ('www--unit--tests-rule-a', 'www--unit--tests-pool-a'):
+                for change_id in (str, str.upper):
+                    provider = self._tm_provider(
+                        ('www', self.NESTED, 'www'), change_id=change_id
+                    )
+                    desired = self._zone(
+                        ('www', 'CNAME', self.NESTED, octodns),
+                        (name, 'CNAME', self.DYNAMIC, {}),
+                    )
+                    with self.assertRaises(AzureException) as ctx:
+                        provider.plan(desired)
+                    self.assertIn(
+                        f'wants to use {name}--unit--tests, which '
+                        'www.unit.tests. is using',
+                        str(ctx.exception),
+                    )
+
+    @with_managed_by()
+    def test_extra_changes_nested_by_hand(self):
+        # unmanaged `foo`'s root was edited to nest managed `bar`'s rule profile
+        for octodns in UNMANAGED:
+            provider = self._tm_provider(
+                ('bar', self.NESTED, 'bar'), ('foo', self.NESTED, 'foo')
+            )
+            lister = provider._tm_client.profiles.list_by_resource_group
+            profiles = {p.name: p for p in lister.return_value}
+            rule = '-rule-a--unit--tests'
+            (endpoint,) = [
+                e
+                for e in profiles['foo--unit--tests'].endpoints
+                if e.target_resource_id.endswith(rule)
+            ]
+            endpoint.target_resource_id = profiles[f'bar--unit--tests{rule}'].id
+
+            foo = ('foo', 'CNAME', self.NESTED, octodns)
+            desired = self._zone(('bar', 'CNAME', self.NESTED, {}), foo)
+            self.assertIsNone(provider.plan(desired))
+
+            desired = self._zone(
+                ('bar', 'CNAME', self.NESTED, self.DIFFERS), foo
+            )
+            plan = provider.plan(desired)
+            self.assertEqual([(Update, 'bar')], self._changes(plan))
+
+    @with_managed_by()
+    def test_unmanaged_profiles_cycle(self):
+        # populate can't load either of these, so not through plan
+        provider = self._provider()
+        root_id = provider._profile_name_to_id('www--unit--tests')
+        provider._tm_aliases['unit.tests'][('www', 'CNAME')] = root_id
+        provider._traffic_managers[root_id] = Profile(
+            id=root_id,
+            endpoints=[
+                Endpoint(target_resource_id=root_id),
+                Endpoint(target_resource_id='/not/in/the/resource/group'),
+            ],
+        )
+        desired = self._zone(('www', 'CNAME', self.NESTED, UNMANAGED[0]))
+        self.assertEqual(
+            {root_id.lower(): 'www.unit.tests.'},
+            provider._unmanaged_profiles(desired),
+        )
+
+    @with_managed_by()
+    def test_extra_changes_shared_prefix(self):
+        # its profile starts with www--unit--tests-rule-, but isn't `www`'s
+        name = 'www--unit--tests-rule-b'
+        for octodns in UNMANAGED:
+            provider = self._tm_provider(
+                ('www', self.NESTED, 'www'), (name, self.DYNAMIC, name)
+            )
+            www = ('www', 'CNAME', self.NESTED, octodns)
+            desired = self._zone(www, (name, 'CNAME', self.DYNAMIC, {}))
+            self.assertIsNone(provider.plan(desired))
+
+            desired = self._zone(
+                www, (name, 'CNAME', self.DYNAMIC, self.DIFFERS)
+            )
+            plan = provider.plan(desired)
+            self.assertEqual([(Update, name)], self._changes(plan))
+
+    @with_managed_by()
+    def test_extra_changes_two_zones(self):
+        for octodns in UNMANAGED:
+            provider = self._aliased_provider(self.SAME_PROFILES)
+            lister = provider.dns_client.record_sets.list_by_dns_zone
+            live = {'unit.tests': lister.return_value, 'other.tests': []}
+            lister.side_effect = lambda rg, name, top: live[name]
+            records = (
+                ('sub.www', 'CNAME', self.DYNAMIC, {}),
+                (self.SAME_PROFILES, 'CNAME', self.DYNAMIC, octodns),
+            )
+            other = self._zone(*records, zone_name='other.tests.')
+            plans = []
+
+            class PlanOther(BaseProcessor):
+                # zones are planned concurrently, this plans the other one
+                # after unit.tests. has been populated
+                def process_target_zone(self, existing, target, lenient=False):
+                    plans.append(target.plan(other))
+                    return existing
+
+            with self.assertRaises(AzureException) as ctx:
+                provider.plan(
+                    self._zone(*records), processors=[PlanOther('other')]
+                )
+            self.assertIn('sub--www.unit.tests. is using', str(ctx.exception))
+            self.assertEqual(
+                [[(Create, 'sub.www')]], [self._changes(p) for p in plans]
+            )
+
+    @without_managed_by()
+    def test_without_managed_by(self):
+        # the flags make no difference to the checks
+        for octodns in UNMANAGED:
+            for values in (['', 'foo'], ['']):
+                desired = self._zone(
+                    ('txt', 'TXT', {'values': values}, octodns)
+                )
+                with self.assertRaises(SupportsException):
+                    self._provider(self._live_txt()).plan(desired)
+
+            provider = self._provider(self._live_root_ns())
+            with self.assertRaises(SupportsException):
+                provider.plan(self._zone(('', 'NS', self.ROOT_NS, octodns)))
+
+            octodns = {**octodns, 'healthcheck': {'path': '/differs'}}
+            provider = self._dynamic_provider()
+            plan = provider.plan(
+                self._zone(('dyn', 'CNAME', self.DYNAMIC, octodns))
+            )
+            self.assertEqual([(Update, 'dyn')], self._changes(plan))
+
+            # neither is live
+            desired = self._zone(
+                ('sub.www', 'CNAME', self.DYNAMIC, {}),
+                (self.SAME_PROFILES, 'CNAME', self.DYNAMIC, octodns),
+            )
+            with self.assertRaises(AzureException) as ctx:
+                self._provider().plan(desired)
+            self.assertIn('both want to use', str(ctx.exception))
